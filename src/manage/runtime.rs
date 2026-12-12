@@ -634,10 +634,14 @@ impl Manager {
     }
 
     fn classify_config(&self, next: &Config) -> ChangeImpact {
+        self.classify_config_with_running(next, self.resolver().is_some())
+    }
+
+    fn classify_config_with_running(&self, next: &Config, running: bool) -> ChangeImpact {
         let Some(saved) = &self.saved_config else {
             return ChangeImpact::Restart;
         };
-        saved.classify_change(next, self.resolver().is_some())
+        saved.classify_change(next, running)
     }
 
     pub fn validation(&self, toml: &str) -> Result<Validation> {
@@ -870,10 +874,11 @@ impl Manager {
             self.publish_observation();
             return Ok(false);
         };
-        if let ChangeImpact::Hot { replace_cache } = self.classify_config(&config) {
+        let running_resolver = self.resolver().cloned();
+        let impact = self.classify_config_with_running(&config, running_resolver.is_some());
+        if let (Some(resolver), ChangeImpact::Hot { replace_cache }) = (running_resolver, impact) {
             let store = self.store.clone();
             let saved = next.clone();
-            let resolver = self.resolver().expect("running cache-only target").clone();
             tokio::task::spawn_blocking(move || store.save(&saved)).await??;
             self.filters.publish_config(filter_candidate, next.revision);
             if replace_cache {

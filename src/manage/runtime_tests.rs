@@ -1018,3 +1018,50 @@ async fn explicit_defaults_do_not_restart_or_replace_cache() {
     assert_eq!(manager.generation, generation);
     manager.terminal_shutdown(true).await;
 }
+
+#[tokio::test]
+async fn hot_commit_upgrades_to_restart_when_dns_task_exits_after_preparation() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("state")).unwrap();
+    let original = Stored {
+        username: "admin".into(),
+        password_hash: super::super::store::hash_password("local-test-password").unwrap(),
+        toml: config(),
+        previous: None,
+        revision: 1,
+    };
+    store.save(&original).unwrap();
+    let active = Arc::new(Mutex::new(Active {
+        snapshot: Arc::new(Snapshot::initial()),
+        sessions: vec![],
+    }));
+    let mut manager = Manager::open(store, "127.0.0.1:3000".parse().unwrap(), active)
+        .await
+        .unwrap();
+    let generation = manager.generation;
+    let mut next = original.clone();
+    next.revision += 1;
+    next.previous = Some(original.toml);
+    next.toml.push_str("\n[cache]\nmax_ttl_secs = 120\n");
+    assert!(matches!(
+        manager.change_impact(&next.toml).unwrap(),
+        ChangeImpact::Hot {
+            replace_cache: true
+        }
+    ));
+    let prepared = manager.preparation(next).unwrap().run().await.unwrap();
+    manager.simulate_exit();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while manager.resolver().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("aborted DNS task settles");
+    let restarted = manager.commit(prepared).await.unwrap();
+    assert!(restarted);
+    assert!(manager.resolver().is_some());
+    assert!(manager.generation > generation);
+    assert_eq!(manager.saved.as_ref().unwrap().revision, 2);
+    manager.terminal_shutdown(true).await;
+}

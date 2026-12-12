@@ -19,6 +19,7 @@ use crate::config::PrefetchConfig;
 #[derive(Default)]
 pub(super) struct Refresh {
     state: Mutex<State>,
+    drained: tokio::sync::Notify,
     scheduled: AtomicU64,
     success: AtomicU64,
     failure: AtomicU64,
@@ -157,6 +158,21 @@ impl Refresh {
             std::mem::take(&mut state.tasks)
         };
         while tasks.join_next().await.is_some() {}
+        loop {
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self
+                .state
+                .lock()
+                .expect("refresh state poisoned")
+                .active
+                .is_empty()
+            {
+                break;
+            }
+            notified.await;
+        }
     }
 }
 
@@ -197,6 +213,11 @@ impl Drop for Completion {
                 }
             }
             None => {}
+        }
+        let empty = state.active.is_empty();
+        drop(state);
+        if empty {
+            owner.drained.notify_waiters();
         }
     }
 }
@@ -367,5 +388,41 @@ mod tests {
             .await
             .expect("cancel drops pending network future");
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_concurrent_schedule_work_factory_to_drain() {
+        let refresh = Arc::new(Refresh::default());
+        let config = PrefetchConfig::default();
+        let handle = tokio::runtime::Handle::current();
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let scheduler = std::thread::spawn({
+            let refresh = Arc::clone(&refresh);
+            let q = query("race.test.");
+            move || {
+                let _guard = handle.enter();
+                refresh.schedule(&q, 0, &config, Purpose::Prefetch, move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    std::future::pending::<bool>()
+                });
+            }
+        });
+        entered_rx.recv().unwrap();
+        let shutdown = tokio::spawn({
+            let refresh = Arc::clone(&refresh);
+            async move { refresh.shutdown().await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!shutdown.is_finished());
+        assert_eq!(refresh.snapshot().active, 1);
+        release_tx.send(()).unwrap();
+        scheduler.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), shutdown)
+            .await
+            .expect("shutdown completes after active work drains")
+            .unwrap();
+        assert_eq!(refresh.snapshot().active, 0);
     }
 }

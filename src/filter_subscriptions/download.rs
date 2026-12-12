@@ -97,16 +97,20 @@ impl SubscriptionReader {
     }
 }
 
+fn valid_raw_url(value: &str) -> bool {
+    value.len() <= 2048
+        && !value.contains('\\')
+        && !value
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_ascii_whitespace())
+        && !authority_has_userinfo(value)
+}
+
 pub fn canonical_url(value: &str) -> Result<String, DownloadError> {
     if !value
         .get(..8)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
-        || value.contains('\\')
-        || value.len() > 2048
-        || value
-            .chars()
-            .any(|c| c.is_ascii_control() || c.is_ascii_whitespace())
-        || authority_has_userinfo(value)
+        || !valid_raw_url(value)
     {
         return Err(DownloadError::new("destination_not_allowed"));
     }
@@ -132,7 +136,7 @@ pub fn canonical_url(value: &str) -> Result<String, DownloadError> {
     Ok(url.into())
 }
 
-fn valid_hash(value: &str) -> bool {
+pub(super) fn valid_hash(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -232,14 +236,7 @@ where
                 .headers
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok())
-                .filter(|v| {
-                    v.len() <= 2048
-                        && !v.contains('\\')
-                        && !v
-                            .chars()
-                            .any(|c| c.is_ascii_control() || c.is_ascii_whitespace())
-                        && !authority_has_userinfo(v)
-                })
+                .filter(|v| valid_raw_url(v))
                 .ok_or_else(|| DownloadError::new("destination_not_allowed"))?;
             let joined = Url::parse(&current)
                 .expect("canonical URL")

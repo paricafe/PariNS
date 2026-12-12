@@ -26,6 +26,24 @@ pub struct Answer {
     pub failure_reason: Option<crate::upstreams::diagnostics::Reason>,
     pub prefetch: bool,
 }
+impl Default for Answer {
+    fn default() -> Self {
+        Self {
+            response: Err(()),
+            stale_eligible: false,
+            admitted: false,
+            upstream: None,
+            outgoing_ecs: None,
+            cached: false,
+            cache_store: None,
+            cache_scope: None,
+            upstream_trace: None,
+            failure_stage: None,
+            failure_reason: None,
+            prefetch: false,
+        }
+    }
+}
 type Work = BoxFuture<'static, Answer>;
 type Group = (WeakShared<Work>, Arc<AtomicBool>, Arc<AtomicUsize>);
 

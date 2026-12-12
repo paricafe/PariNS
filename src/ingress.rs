@@ -5,9 +5,15 @@ use crate::{
     protocol,
     resolver::{Delivery, ForcedShutdown, Resolver},
 };
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
-    sync::{Semaphore, watch},
+    net::{TcpListener, TcpStream},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::{JoinError, JoinSet},
     time::timeout,
 };
@@ -52,24 +58,93 @@ impl Ingress {
             .ok()
     }
 
+    pub(crate) fn admit_tcp_connection(
+        &self,
+        peer: IpAddr,
+    ) -> Option<(OwnedSemaphorePermit, Permit)> {
+        if let Ok(permit) = self.connections.clone().try_acquire_owned()
+            && let Some(source) = self.admit_connection(peer)
+        {
+            return Some((permit, source));
+        }
+        self.resolver.metrics().inc(Counter::ConnectionsRejected);
+        None
+    }
+
+    pub(crate) fn admit_query_permits(
+        &self,
+        peer: IpAddr,
+    ) -> Option<(Permit, OwnedSemaphorePermit)> {
+        let source = self.admit_query(peer)?;
+        let permit = self.queries.clone().try_acquire_owned().ok()?;
+        Some((source, permit))
+    }
+
     pub async fn stopped(&self) {
         let mut stop = self.stop.clone();
         let _ = stop.wait_for(|stopping| *stopping).await;
     }
 
     pub async fn drain<T: 'static>(&self, tasks: &mut JoinSet<T>, cause: ForcedShutdown) {
+        self.drain_inner(tasks, Some(cause)).await;
+    }
+
+    async fn drain_inner<T: 'static>(&self, tasks: &mut JoinSet<T>, cause: Option<ForcedShutdown>) {
         if timeout(self.shutdown_grace, async {
             while tasks.join_next().await.is_some() {}
         })
         .await
         .is_err()
         {
-            if *self.stop.borrow() {
+            if let Some(cause) = cause
+                && *self.stop.borrow()
+            {
                 self.resolver.force_shutdown(cause);
             }
             tasks.abort_all();
             while tasks.join_next().await.is_some() {}
         }
+    }
+
+    pub(crate) async fn serve_tcp<P, A, F, Fut>(
+        &self,
+        listener: TcpListener,
+        name: &'static str,
+        drain_cause: Option<ForcedShutdown>,
+        mut admit: A,
+        mut handle: F,
+    ) -> anyhow::Result<()>
+    where
+        P: Send + 'static,
+        A: FnMut(&Self, IpAddr) -> Option<P>,
+        F: FnMut(&Self, TcpStream, SocketAddr, P) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let mut stop = self.stop.clone();
+        let mut tasks = JoinSet::new();
+        let mut accepting = crate::transport::accept::Acceptor::new(&listener);
+        let outcome = loop {
+            if *stop.borrow() {
+                break Ok(());
+            }
+            tokio::select! {
+                _ = stop.changed() => break Ok(()),
+                Some(result) = tasks.join_next(), if !tasks.is_empty() => self.settle(name, result),
+                accepted = accepting.accept() => {
+                    let (stream, peer) = match accepted {
+                        Ok(accepted) => accepted,
+                        Err(error) => break Err(error.into()),
+                    };
+                    let Some(permit) = admit(self, peer.ip()) else {
+                        continue;
+                    };
+                    tasks.spawn(handle(self, stream, peer, permit));
+                }
+            }
+        };
+        drop(listener);
+        self.drain_inner(&mut tasks, drain_cause).await;
+        outcome
     }
 
     fn rejected(&self, reason: Denied, counter: Counter) {
@@ -99,26 +174,18 @@ impl Ingress {
         transport: &str,
     ) -> (Option<Vec<u8>>, Option<Delivery<'_>>) {
         self.resolver.metrics().inc(Counter::EncryptedReceived);
-        let Some(_source) = self.admit_query(peer) else {
+        let Some(_permits) = self.admit_query_permits(peer) else {
             self.resolver.metrics().inc(Counter::EncryptedRejected);
             return self.rejected_reply(bytes, peer, transport);
         };
-        match self.queries.clone().try_acquire_owned() {
-            Ok(_permit) => {
-                let (reply, delivery) = self
-                    .resolver
-                    .resolve_for_delivery(bytes, peer, transport)
-                    .await;
-                (
-                    reply.and_then(|r| r.padding.encode_response(&r.message, true).ok()),
-                    Some(delivery),
-                )
-            }
-            Err(_) => {
-                self.resolver.metrics().inc(Counter::EncryptedRejected);
-                self.rejected_reply(bytes, peer, transport)
-            }
-        }
+        let (reply, delivery) = self
+            .resolver
+            .resolve_for_delivery(bytes, peer, transport)
+            .await;
+        (
+            reply.and_then(|r| r.padding.encode_response(&r.message, true).ok()),
+            Some(delivery),
+        )
     }
 
     fn rejected_reply(

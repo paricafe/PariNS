@@ -45,16 +45,7 @@ pub(crate) struct HttpsReader {
 }
 impl HttpsReader {
     pub fn new() -> Self {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("ring supports TLS")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let tls = crate::tls::client_config(None, b"http/1.1").expect("ring supports TLS");
         Self { tls: Arc::new(tls) }
     }
 

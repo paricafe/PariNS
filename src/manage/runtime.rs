@@ -385,21 +385,19 @@ impl Manager {
             cache_report.reason = Some("software update recovery requires a cold cache".into());
         }
         if let Some(config) = config {
-            let snapshot = tokio::task::spawn_blocking(move || {
-                if config.doh.is_some() {
-                    Snapshot::prepare(&config, address)
-                } else {
-                    match Snapshot::prepare(&config, address) {
-                        Ok(snapshot) => Ok(snapshot),
-                        Err(error) if error.is::<super::transport::CertificateInvalid>() => {
-                            Snapshot::describe(&config, address)
-                        }
-                        Err(error) => Err(error),
+            let snapshot =
+                tokio::task::spawn_blocking(move || match Snapshot::prepare(&config, address) {
+                    Ok(snapshot) => Ok(snapshot),
+                    Err(error)
+                        if config.doh.is_none()
+                            && error.is::<super::transport::CertificateInvalid>() =>
+                    {
+                        Snapshot::describe(&config, address)
                     }
-                }
-            })
-            .await?
-            .map_err(|error| anyhow!("management TLS stage failed: {error:#}"))?;
+                    Err(error) => Err(error),
+                })
+                .await?
+                .map_err(|error| anyhow!("management TLS stage failed: {error:#}"))?;
             active.lock().unwrap().snapshot = Arc::new(snapshot);
         }
         let observation = super::observation::Observation::new(
@@ -495,12 +493,8 @@ impl Manager {
     }
 
     fn certificate_status(&self) -> Value {
-        let certificates = self.active.lock().unwrap().snapshot.certificates.clone();
-        let mut value = certificates
-            .map(|set| serde_json::json!(set.summary()))
-            .unwrap_or_else(|| serde_json::json!({"certificate_generation":0,"roles":[]}));
-        value["last_reload"] = serde_json::json!(self.last_reload);
-        value
+        let transport = self.active.lock().unwrap().snapshot.clone();
+        transport.certificate_status(&self.last_reload)
     }
 
     pub async fn reload_certificates(
@@ -553,15 +547,7 @@ impl Manager {
             serde_json::json!({"attempt_id":state.reload_attempt,"source":source,"started_at_ms":started,"completed_at_ms":crate::clock::unix_ms(),"outcome":outcome,"error_code":error_code}),
         );
         state.publish_observation();
-        result.map_err(|error| {
-            if error.is::<crate::tls::ManagementNameMismatch>()
-                || error.is::<super::transport::CertificateInvalid>()
-            {
-                error
-            } else {
-                super::transport::CertificateInvalid(error).into()
-            }
-        })?;
+        result.map_err(super::transport::CertificateInvalid::wrap)?;
         let status = state.certificate_status();
         Ok(
             serde_json::json!({"outcome":outcome,"certificate_generation":status["certificate_generation"],"certificates":status}),

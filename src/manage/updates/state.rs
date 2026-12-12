@@ -68,6 +68,16 @@ pub(super) struct Operation {
     pub reason: Option<String>,
     pub finished: bool,
 }
+impl Operation {
+    pub fn active_in<'a>(&self, root: &'a ipc::PublicStatus) -> Option<&'a ipc::OperationStatus> {
+        root.active_operation
+            .as_ref()
+            .filter(|s| s.operation_id == self.operation_id && s.phase_nonce == self.phase_nonce)
+    }
+    pub fn terminal_in<'a>(&self, root: &'a ipc::PublicStatus) -> Option<&'a ipc::OperationStatus> {
+        root.terminal_for(&self.operation_id, &self.phase_nonce)
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AppState {
@@ -163,12 +173,15 @@ pub(super) fn atomic(dir: &Path, name: &str, temp: &str, bytes: &[u8]) -> Result
     let _ = std::fs::remove_file(temp);
     result
 }
-pub(super) fn own_identity() -> Result<ipc::InstalledIdentity> {
+pub(super) fn current_exe() -> Result<PathBuf> {
     #[cfg(target_os = "linux")]
-    let path = PathBuf::from("/proc/self/exe");
+    return Ok(PathBuf::from("/proc/self/exe"));
     #[cfg(not(target_os = "linux"))]
-    let path = std::env::current_exe()?;
-    let mut file = File::open(path)?;
+    Ok(std::env::current_exe()?)
+}
+
+pub(super) fn own_identity() -> Result<ipc::InstalledIdentity> {
+    let mut file = File::open(current_exe()?)?;
     ensure!(file.metadata()?.is_file(), "program must be a regular file");
     let mut hash = Sha256::new();
     let mut bytes = [0; 65536];

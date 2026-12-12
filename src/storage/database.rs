@@ -42,6 +42,9 @@ const CHECK_PROGRESS_OPS: std::ffi::c_int = if cfg!(test) { 1 } else { 1000 };
 const EVICTION_BATCH: u64 = 256;
 const MAX_WRITE_EVICTION: u64 = 4 * EVICTION_BATCH;
 const FLUSH_BUDGET: Duration = Duration::from_secs(8);
+const DELETE_OLDEST_LOGS: &str =
+    "DELETE FROM query_log WHERE id IN (SELECT id FROM query_log ORDER BY id LIMIT ?)";
+const DELETE_OLDEST_POINTS: &str = "DELETE FROM statistics_points WHERE rowid IN (SELECT rowid FROM statistics_points ORDER BY retention_ms, rowid LIMIT ?)";
 #[cfg(test)]
 pub(super) static CHECK_DELAYS: Mutex<Vec<(PathBuf, Duration)>> = Mutex::new(Vec::new());
 #[cfg(test)]
@@ -178,13 +181,10 @@ pub(super) fn run(
                 } else {
                     db.trim_capacity()
                 };
-                db.report_error(&shared, &result);
                 if cleanup_due {
                     db.last_cleanup = Instant::now();
                 }
-                let refreshed = db.refresh_log_state(&shared);
-                db.report_error(&shared, &refreshed);
-                db.update_status(&shared);
+                db.finish_maintenance(&shared, &result);
                 last_status = Instant::now();
             }
             let reset_days = db.settings.statistics.reset_interval_days;
@@ -278,27 +278,81 @@ fn sample_filesystem(shared: &Shared, directory: Option<&Path>) {
     shared.status.lock().expect("storage status").filesystem = observation;
 }
 
+fn set_meta(conn: &Connection, key: &str, value: u64) -> Result<()> {
+    conn.prepare_cached("UPDATE metadata SET value=?1 WHERE key=?2")?
+        .execute(params![value, key])?;
+    Ok(())
+}
+
+fn sum_file_len(dir: &Path, primary: &str) -> u64 {
+    [
+        primary,
+        "observability.sqlite3-wal",
+        "observability.sqlite3-shm",
+    ]
+    .iter()
+    .map(|name| {
+        std::fs::metadata(dir.join(name))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    })
+    .sum()
+}
+
+fn trim_log_limits(
+    conn: &Connection,
+    settings: &crate::query_log::Settings,
+    now: u64,
+) -> Result<()> {
+    let (count, bytes) = (epoch(conn, "log_count")?, epoch(conn, "log_bytes")?);
+    let (n, reason) = if count > settings.max_entries as u64 {
+        (
+            (count - settings.max_entries as u64).min(256),
+            CleanupReason::EntryLimit,
+        )
+    } else if bytes > settings.max_bytes {
+        (
+            oldest_log_count(conn, bytes - settings.max_bytes)? as u64,
+            CleanupReason::ByteLimit,
+        )
+    } else {
+        return Ok(());
+    };
+    if n > 0 {
+        let removed = conn.prepare_cached(DELETE_OLDEST_LOGS)?.execute([n])?;
+        record_cleanup(conn, reason, removed as u64, now)?;
+    }
+    Ok(())
+}
+
+fn trim_point_limit(conn: &Connection, max_samples: usize, now: u64) -> Result<()> {
+    let points = epoch(conn, "point_count")?;
+    if points > max_samples as u64 {
+        let limit = (points - max_samples as u64).min(256);
+        let removed = conn
+            .prepare_cached(DELETE_OLDEST_POINTS)?
+            .execute([limit])?;
+        record_cleanup(conn, CleanupReason::EntryLimit, removed as u64, now)?;
+    }
+    Ok(())
+}
+
 fn record_cleanup(conn: &Connection, reason: CleanupReason, removed: u64, at: u64) -> Result<()> {
     if removed == 0 {
         return Ok(());
     }
     conn.prepare_cached("UPDATE metadata SET value=value+?1 WHERE key=?2")?
         .execute(params![removed, reason.key()])?;
-    conn.prepare_cached("UPDATE metadata SET value=? WHERE key='cleanup_last_reason'")?
-        .execute([reason.code()])?;
-    conn.prepare_cached("UPDATE metadata SET value=? WHERE key='cleanup_last_at_ms'")?
-        .execute([at])?;
-    Ok(())
+    set_meta(conn, "cleanup_last_reason", reason.code())?;
+    set_meta(conn, "cleanup_last_at_ms", at)
 }
 
 fn evict_database(conn: &Connection, limit: u64, now: u64) -> Result<()> {
-    let mut removed = conn
-        .prepare_cached(
-            "DELETE FROM query_log WHERE id IN (SELECT id FROM query_log ORDER BY id LIMIT ?)",
-        )?
-        .execute([limit])?;
+    let mut removed = conn.prepare_cached(DELETE_OLDEST_LOGS)?.execute([limit])?;
     if removed == 0 {
-        removed = conn.prepare_cached("DELETE FROM statistics_points WHERE rowid IN (SELECT rowid FROM statistics_points ORDER BY retention_ms, rowid LIMIT ?)")?.execute([limit])?;
+        removed = conn
+            .prepare_cached(DELETE_OLDEST_POINTS)?
+            .execute([limit])?;
     }
     record_cleanup(conn, CleanupReason::DatabaseLimit, removed as u64, now)
 }
@@ -526,10 +580,7 @@ impl Database {
         self.settings_pending = true;
         drop(desired);
         let result = self.set_page_cap().and_then(|_| self.cleanup());
-        self.report_error(shared, &result);
-        let refreshed = self.refresh_log_state(shared);
-        self.report_error(shared, &refreshed);
-        self.update_status(shared);
+        self.finish_maintenance(shared, &result);
     }
     fn cleanup_now(&mut self) -> u64 {
         let advancing = self.cleanup_wall.saturating_add(
@@ -553,32 +604,22 @@ impl Database {
     }
     fn disk_bytes(&self) -> Result<u64> {
         if let Some(dir) = &self.directory {
-            Ok([
-                "observability.sqlite3",
-                "observability.sqlite3-wal",
-                "observability.sqlite3-shm",
-            ]
-            .iter()
-            .map(|name| {
-                std::fs::metadata(dir.join(name))
-                    .map(|m| m.len())
-                    .unwrap_or(0)
-            })
-            .sum())
+            Ok(sum_file_len(dir, "observability.sqlite3"))
         } else {
             let (size, pages, _) = self.page_info()?;
             Ok(size * pages)
         }
     }
-    fn set_page_cap(&self) -> Result<()> {
-        let (size, count, _) = self.page_info()?;
-        let cap = (self
-            .settings
+    fn page_cap(&self, size: u64) -> u64 {
+        self.settings
             .storage
             .max_database_bytes
             .saturating_sub(1_048_576)
-            / size)
-            .max(count);
+            / size
+    }
+    fn set_page_cap(&self) -> Result<()> {
+        let (size, count, _) = self.page_info()?;
+        let cap = self.page_cap(size).max(count);
         self.conn.pragma_update(None, "max_page_count", cap)?;
         Ok(())
     }
@@ -629,38 +670,11 @@ impl Database {
     fn trim_capacity(&mut self) -> Result<()> {
         let now = self.cleanup_now();
         let tx = self.conn.transaction()?;
-        let count = epoch(&tx, "log_count")?;
-        let bytes = epoch(&tx, "log_bytes")?;
-        let (n, reason) = if count > self.settings.query_log.max_entries as u64 {
-            (
-                (count - self.settings.query_log.max_entries as u64).min(256),
-                CleanupReason::EntryLimit,
-            )
-        } else if bytes > self.settings.query_log.max_bytes {
-            (
-                oldest_log_count(&tx, bytes - self.settings.query_log.max_bytes)? as u64,
-                CleanupReason::ByteLimit,
-            )
-        } else {
-            (0, CleanupReason::DatabaseLimit)
-        };
-        if n > 0 {
-            let removed = tx.prepare_cached("DELETE FROM query_log WHERE id IN (SELECT id FROM query_log ORDER BY id LIMIT ?)")?.execute([n])?;
-            record_cleanup(&tx, reason, removed as u64, now)?;
-        }
-        let points = epoch(&tx, "point_count")?;
-        if points > self.settings.statistics.max_samples as u64 {
-            let removed = tx.prepare_cached("DELETE FROM statistics_points WHERE rowid IN (SELECT rowid FROM statistics_points ORDER BY retention_ms, rowid LIMIT ?)")?.execute([(points - self.settings.statistics.max_samples as u64).min(256)])?;
-            record_cleanup(&tx, CleanupReason::EntryLimit, removed as u64, now)?;
-        }
+        trim_log_limits(&tx, &self.settings.query_log, now)?;
+        trim_point_limit(&tx, self.settings.statistics.max_samples, now)?;
         tx.commit()?;
         let (size, pages, free) = self.page_info()?;
-        let cap = self
-            .settings
-            .storage
-            .max_database_bytes
-            .saturating_sub(1_048_576)
-            / size;
+        let cap = self.page_cap(size);
         if pages.saturating_sub(free) + 32 >= cap {
             let tx = self.conn.transaction()?;
             evict_database(&tx, EVICTION_BATCH, now)?;
@@ -676,31 +690,11 @@ impl Database {
         let tx = self.conn.transaction()?;
         let removed = tx.prepare_cached("DELETE FROM query_log WHERE id IN (SELECT id FROM query_log WHERE retention_ms <= ? ORDER BY retention_ms LIMIT 256)")?.execute( [cutoff])?;
         record_cleanup(&tx, CleanupReason::Age, removed as u64, now)?;
-        let (count, bytes) = (epoch(&tx, "log_count")?, epoch(&tx, "log_bytes")?);
-        let overflow = count
-            .saturating_sub(self.settings.query_log.max_entries as u64)
-            .min(256);
-        if overflow > 0 {
-            let removed = tx.prepare_cached("DELETE FROM query_log WHERE id IN (SELECT id FROM query_log ORDER BY id LIMIT ?)")?.execute(
-                [overflow],
-            )?;
-            record_cleanup(&tx, CleanupReason::EntryLimit, removed as u64, now)?;
-        } else if bytes > self.settings.query_log.max_bytes {
-            let count = oldest_log_count(&tx, bytes - self.settings.query_log.max_bytes)?;
-            let removed = tx.prepare_cached("DELETE FROM query_log WHERE id IN (SELECT id FROM query_log ORDER BY id LIMIT ?)")?.execute(
-                [count],
-            )?;
-            record_cleanup(&tx, CleanupReason::ByteLimit, removed as u64, now)?;
-        }
+        trim_log_limits(&tx, &self.settings.query_log, now)?;
         let removed = tx.prepare_cached("DELETE FROM statistics_points WHERE rowid IN (SELECT rowid FROM statistics_points WHERE retention_ms <= ? ORDER BY retention_ms LIMIT 256)")?.execute( [point_cutoff])?;
         record_cleanup(&tx, CleanupReason::Age, removed as u64, now)?;
-        let points = epoch(&tx, "point_count")?;
-        if points > self.settings.statistics.max_samples as u64 {
-            let removed = tx.prepare_cached("DELETE FROM statistics_points WHERE rowid IN (SELECT rowid FROM statistics_points ORDER BY retention_ms, rowid LIMIT ?)")?.execute( [(points - self.settings.statistics.max_samples as u64).min(256)])?;
-            record_cleanup(&tx, CleanupReason::EntryLimit, removed as u64, now)?;
-        }
-        tx.prepare_cached("UPDATE metadata SET value=? WHERE key='clock_lower_ms'")?
-            .execute([now])?;
+        trim_point_limit(&tx, self.settings.statistics.max_samples, now)?;
+        set_meta(&tx, "clock_lower_ms", now)?;
         let age_pending = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM query_log WHERE retention_ms <= ?1) OR EXISTS(SELECT 1 FROM statistics_points WHERE retention_ms <= ?2)",
             params![cutoff, point_cutoff],
@@ -710,12 +704,7 @@ impl Database {
         self.age_pending = age_pending;
         self.conn.execute_batch("PRAGMA incremental_vacuum(256)")?;
         let (size, pages, free) = self.page_info()?;
-        let desired = self
-            .settings
-            .storage
-            .max_database_bytes
-            .saturating_sub(1_048_576)
-            / size;
+        let desired = self.page_cap(size);
         if (pages > desired && free == 0)
             || (pages <= desired && pages.saturating_sub(free) + 32 >= desired && free < 32)
         {
@@ -791,8 +780,7 @@ impl Database {
             return Ok(true);
         }
         let (size, pages, free) = self.page_info()?;
-        Ok(pages.saturating_sub(free) + 32
-            >= limits.storage.max_database_bytes.saturating_sub(1_048_576) / size
+        Ok(pages.saturating_sub(free) + 32 >= self.page_cap(size)
             || self.disk_bytes()? > limits.storage.max_database_bytes)
     }
     fn write_with_headroom(
@@ -835,12 +823,7 @@ impl Database {
         deadline: Instant,
     ) -> Result<()> {
         let (size, pages, free) = self.page_info()?;
-        let cap = self
-            .settings
-            .storage
-            .max_database_bytes
-            .saturating_sub(1_048_576)
-            / size;
+        let cap = self.page_cap(size);
         let batch_bytes: u64 = batch.iter().map(|item| item.charge).sum();
         let headroom = 32 + batch_bytes.div_ceil(size);
         let mut evict = if cap.saturating_sub(pages) + free < headroom {
@@ -917,7 +900,7 @@ impl Database {
             .saturating_sub(self.settings.query_log.max_entries as u64)
             .min(inserted);
         if overflow > 0 {
-            let removed = tx.prepare_cached("DELETE FROM query_log WHERE id IN (SELECT id FROM query_log ORDER BY id LIMIT ?)")?.execute([overflow])?;
+            let removed = tx.prepare_cached(DELETE_OLDEST_LOGS)?.execute([overflow])?;
             record_cleanup(
                 &tx,
                 CleanupReason::EntryLimit,
@@ -957,6 +940,26 @@ impl Database {
         Ok(())
     }
 
+    fn finish_maintenance<T>(&mut self, shared: &Shared, result: &Result<T>) {
+        self.report_error(shared, result);
+        let refreshed = self.refresh_log_state(shared);
+        self.report_error(shared, &refreshed);
+        self.update_status(shared);
+    }
+    fn finish_command<T>(
+        &mut self,
+        shared: &Shared,
+        reply: Reply<T>,
+        update: bool,
+        run: impl FnOnce(&mut Self) -> Result<T>,
+    ) {
+        let result = run(self);
+        self.report_error(shared, &result);
+        if update {
+            self.update_status(shared);
+        }
+        let _ = reply.send(result);
+    }
     fn command(&mut self, command: Command, shared: &Shared) {
         match command {
             #[cfg(test)]
@@ -964,37 +967,22 @@ impl Database {
                 let _ = reply.send(action(&mut self.conn));
             }
             Command::List(options, reply) => {
-                let result = self.list(shared, options);
-                self.report_error(shared, &result);
-                let _ = reply.send(result);
+                self.finish_command(shared, reply, false, |db| db.list(shared, options));
             }
             Command::Newer(after_id, filter, reply) => {
-                let result = self.newer(after_id, filter);
-                self.report_error(shared, &result);
-                let _ = reply.send(result);
+                self.finish_command(shared, reply, false, |db| db.newer(after_id, filter));
             }
             Command::ClearLogs(epoch, reply) => {
-                let result = self.clear_logs(shared, epoch);
-                self.report_error(shared, &result);
-                self.update_status(shared);
-                let _ = reply.send(result);
+                self.finish_command(shared, reply, true, |db| db.clear_logs(shared, epoch));
             }
             Command::Statistics(options, reply) => {
-                let result = self.statistics(shared, options);
-                self.report_error(shared, &result);
-                let _ = reply.send(result);
+                self.finish_command(shared, reply, false, |db| db.statistics(shared, options));
             }
             Command::ResetTotals(epoch, reply) => {
-                let result = self.reset_totals(shared, epoch);
-                self.report_error(shared, &result);
-                self.update_status(shared);
-                let _ = reply.send(result);
+                self.finish_command(shared, reply, true, |db| db.reset_totals(shared, epoch));
             }
             Command::ClearHistory(epoch, reply) => {
-                let result = self.clear_history(shared, epoch);
-                self.report_error(shared, &result);
-                self.update_status(shared);
-                let _ = reply.send(result);
+                self.finish_command(shared, reply, true, |db| db.clear_history(shared, epoch));
             }
         }
     }
@@ -1015,10 +1003,7 @@ impl Database {
             self.last_cleanup = Instant::now();
             Ok(())
         });
-        self.report_error(shared, &result);
-        let refreshed = self.refresh_log_state(shared);
-        self.report_error(shared, &refreshed);
-        self.update_status(shared);
+        self.finish_maintenance(shared, &result);
         result
     }
     fn drain(
@@ -1189,8 +1174,7 @@ impl Database {
         let next = check_epoch(&tx, "log_epoch", expected)?;
         let removed = tx.prepare_cached("DELETE FROM query_log")?.execute([])? as u64;
         record_cleanup(&tx, CleanupReason::Manual, removed, unix_ms())?;
-        tx.prepare_cached("UPDATE metadata SET value=? WHERE key='log_epoch'")?
-            .execute([next])?;
+        set_meta(&tx, "log_epoch", next)?;
         tx.commit()?;
         shared.log_epoch.store(next, Ordering::Release);
         self.refresh_log_state(shared)?;
@@ -1216,11 +1200,9 @@ impl Database {
             since_ms: since,
             metrics: Metrics::default().snapshot(),
         };
-        tx.prepare_cached("UPDATE metadata SET value=? WHERE key='totals_epoch'")?
-            .execute([next])?;
+        set_meta(&tx, "totals_epoch", next)?;
         tx.prepare_cached("UPDATE statistics_totals SET epoch=?1,since_ms=?2,run_id=?3,seq=0,payload=?4,reset_clock_ms=?5 WHERE id=1")?.execute( params![next,since,run_id,serde_json::to_vec(&totals)?,reset_clock_ms])?;
-        tx.prepare_cached("UPDATE metadata SET value=? WHERE key='clock_lower_ms'")?
-            .execute([reset_clock_ms])?;
+        set_meta(&tx, "clock_lower_ms", reset_clock_ms)?;
         tx.commit()?;
         self.reset_clock_ms = reset_clock_ms;
         shared
@@ -1247,8 +1229,7 @@ impl Database {
             .prepare_cached("DELETE FROM statistics_points")?
             .execute([])? as u64;
         record_cleanup(&tx, CleanupReason::Manual, removed, unix_ms())?;
-        tx.prepare_cached("UPDATE metadata SET value=? WHERE key='history_epoch'")?
-            .execute([next])?;
+        set_meta(&tx, "history_epoch", next)?;
         tx.commit()?;
         shared
             .stats
@@ -1346,18 +1327,7 @@ impl Database {
                 std::fs::metadata(dir.join("observability.sqlite3"))
                     .map(|m| m.len())
                     .ok(),
-                [
-                    "observability.sqlite3-journal",
-                    "observability.sqlite3-wal",
-                    "observability.sqlite3-shm",
-                ]
-                .iter()
-                .map(|name| {
-                    std::fs::metadata(dir.join(name))
-                        .map(|m| m.len())
-                        .unwrap_or(0)
-                })
-                .sum::<u64>(),
+                sum_file_len(dir, "observability.sqlite3-journal"),
                 std::fs::symlink_metadata(dir.join("dns-cache-clean.snapshot"))
                     .ok()
                     .filter(|m| m.is_file())

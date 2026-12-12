@@ -124,15 +124,11 @@ pub(super) async fn upgrade(
         return Err(stopping());
     }
     if parts.headers.get_all(header::ORIGIN).iter().count() != 1 {
-        return Err(error(
-            StatusCode::FORBIDDEN,
-            "ORIGIN",
-            "Unexpected Host or Origin",
-        ));
+        return Err(super::origin_forbidden());
     }
     let session = shared
         .find_session(&parts.headers, transport)?
-        .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "Sign in required"))?;
+        .ok_or_else(super::unauthorized)?;
     let upgrade_required = || {
         error(
             StatusCode::BAD_REQUEST,

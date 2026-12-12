@@ -1,5 +1,5 @@
 //! Low-privilege source objects and their sole selection authority.
-use super::download::Validators;
+use super::download::{Validators, valid_hash};
 use crate::private_files::{checked_open, create_private, lock_private_dir, private_permissions};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -262,6 +262,20 @@ impl Store {
         self.begin_reserved(reserve_bytes, MAX_OBJECT, "download")
     }
 
+    fn ensure_certain(&self) -> Result<()> {
+        ensure!(
+            !self.uncertain,
+            "catalog durability requires reconciliation"
+        );
+        Ok(())
+    }
+
+    fn promote_staged(&self, stage_path: &Path, target_dir: &str, target: &Path) -> Result<()> {
+        fs::rename(stage_path, target)?;
+        sync_dir(&self.dir.join(target_dir))?;
+        sync_dir(&self.dir.join("staging"))
+    }
+
     pub(crate) fn collect_for_download(
         &mut self,
         now: u64,
@@ -273,11 +287,7 @@ impl Store {
         if needs_download && !self.has_staging_space(MAX_OBJECT)? {
             self.collect_preserving(now, true, preserve)?;
         }
-        ensure!(
-            !self.uncertain,
-            "catalog durability requires reconciliation"
-        );
-        Ok(())
+        self.ensure_certain()
     }
 
     pub(crate) fn reclaim_expired(
@@ -289,11 +299,7 @@ impl Store {
         self.collect_preserving(crate::clock::unix_secs(), false, |fp| {
             prepare == Some(fp) || current.iter().chain(previous).any(|root| root == fp)
         })?;
-        ensure!(
-            !self.uncertain,
-            "catalog durability requires reconciliation"
-        );
-        Ok(())
+        self.ensure_certain()
     }
 
     fn has_staging_space(&self, reserve_bytes: u64) -> Result<bool> {
@@ -304,10 +310,7 @@ impl Store {
     }
 
     fn begin_reserved(&mut self, reserve_bytes: u64, max: u64, kind: &str) -> Result<Staging> {
-        ensure!(
-            !self.uncertain,
-            "catalog durability requires reconciliation"
-        );
+        self.ensure_certain()?;
         ensure!(
             !*self.staging.lock().unwrap(),
             "subscription preparation already running"
@@ -317,10 +320,7 @@ impl Store {
             "invalid staging reservation"
         );
         self.collect_orphans()?;
-        ensure!(
-            !self.uncertain,
-            "catalog durability requires reconciliation"
-        );
+        self.ensure_certain()?;
         ensure!(self.has_staging_space(reserve_bytes)?, DiskLimit);
         let path = self
             .dir
@@ -361,10 +361,7 @@ impl Store {
             "foreign staging file"
         );
         stage.completed = true;
-        ensure!(
-            !self.uncertain,
-            "catalog durability requires reconciliation"
-        );
+        self.ensure_certain()?;
         let metadata = SourceRecord {
             fingerprint: metadata.fingerprint,
             sha256: metadata.sha256,
@@ -387,23 +384,20 @@ impl Store {
         verify_file(&mut path_file, &metadata)?;
         stage.file.sync_all()?;
         let object = self.object_path(&metadata.sha256);
-        if let Some(mut file) = checked_open(&object, false)? {
-            if !object_matches(&mut file, &metadata)? {
-                ensure!(
-                    self.catalog
-                        .records
-                        .iter()
-                        .any(|r| r.sha256 == metadata.sha256),
-                    "unowned corrupt object; manual recovery required"
-                );
-                fs::rename(&stage.path, &object)?;
-                sync_dir(&self.dir.join("objects"))?;
-                sync_dir(&self.dir.join("staging"))?;
-            }
-        } else {
-            fs::rename(&stage.path, &object)?;
-            sync_dir(&self.dir.join("objects"))?;
-            sync_dir(&self.dir.join("staging"))?;
+        let matches = checked_open(&object, false)?
+            .map(|mut file| object_matches(&mut file, &metadata))
+            .transpose()?;
+        if matches == Some(false) {
+            ensure!(
+                self.catalog
+                    .records
+                    .iter()
+                    .any(|r| r.sha256 == metadata.sha256),
+                "unowned corrupt object; manual recovery required"
+            );
+        }
+        if matches != Some(true) {
+            self.promote_staged(&stage.path, "objects", &object)?;
         }
         drop(stage);
         Ok(metadata)
@@ -425,10 +419,7 @@ impl Store {
         expected_revision: u64,
         check: impl FnOnce() -> Result<()>,
     ) -> Result<CommitOutcome> {
-        ensure!(
-            !self.uncertain,
-            "catalog durability requires reconciliation"
-        );
+        self.ensure_certain()?;
         ensure!(
             self.revision() == expected_revision,
             "subscription content revision conflict"
@@ -486,10 +477,7 @@ impl Store {
         fingerprint: &str,
         status: SourceStatus,
     ) -> Result<CommitOutcome> {
-        ensure!(
-            !self.uncertain,
-            "catalog durability requires reconciliation"
-        );
+        self.ensure_certain()?;
         let mut candidate = self.catalog.clone();
         candidate
             .records
@@ -553,12 +541,7 @@ impl Store {
         fingerprint: &str,
         now: u64,
     ) -> Result<Option<(SourceRecord, File)>> {
-        let Some(record) = self
-            .catalog
-            .records
-            .iter()
-            .find(|r| r.fingerprint == fingerprint)
-        else {
+        let Some(record) = self.record(fingerprint) else {
             return Ok(None);
         };
         let Some(mut file) = open_object(&self.dir, record)? else {
@@ -631,9 +614,7 @@ impl Store {
         );
         stage.file.sync_all()?;
         checked_open(&path, false)?;
-        fs::rename(&stage.path, path)?;
-        sync_dir(&self.dir.join("indexes"))?;
-        sync_dir(&self.dir.join("staging"))?;
+        self.promote_staged(&stage.path, "indexes", &path)?;
         Ok(())
     }
 
@@ -720,10 +701,7 @@ impl Store {
         pressure: bool,
         preserve: impl Fn(&str) -> bool,
     ) -> Result<()> {
-        ensure!(
-            !self.uncertain,
-            "catalog durability requires reconciliation"
-        );
+        self.ensure_certain()?;
         ensure!(
             self.disk_bytes()? <= HARD_DISK_LIMIT,
             "subscription storage exceeds hard disk limit; manual recovery required"
@@ -749,10 +727,7 @@ impl Store {
     }
 
     fn collect_orphans(&self) -> Result<()> {
-        ensure!(
-            !self.uncertain,
-            "catalog durability requires reconciliation"
-        );
+        self.ensure_certain()?;
         let pins = self.pins.lock().unwrap().clone();
         let keep: BTreeSet<_> = self
             .catalog
@@ -761,51 +736,18 @@ impl Store {
             .map(|r| r.sha256.as_str())
             .chain(pins.keys().map(String::as_str))
             .collect();
-        for entry in fs::read_dir(self.dir.join("objects"))? {
-            let path = entry?.path();
-            let Some(hash) = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .and_then(|s| s.strip_suffix(".txt"))
-                .filter(|s| valid_hash(s))
-            else {
-                continue;
-            };
-            if keep.contains(hash) {
-                continue;
-            }
-            let Some(mut file) = checked_open(&path, false)? else {
-                continue;
-            };
-            if file.metadata()?.len() <= MAX_OBJECT && hash_file(&mut file)? == hash {
-                fs::remove_file(path)?;
-            }
-        }
-        sync_dir(&self.dir.join("objects"))?;
-        {
-            for entry in fs::read_dir(self.dir.join("indexes"))? {
-                let path = entry?.path();
-                let Some(hash) = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .and_then(|s| s.strip_suffix(".bin"))
-                    .filter(|s| valid_hash(s))
-                else {
-                    continue;
-                };
-                if pins.contains_key(&format!("index:{hash}")) {
-                    continue;
-                }
-                let Some(mut file) = checked_open(&path, false)? else {
-                    continue;
-                };
-                if owned_index(&mut file, hash)? {
-                    fs::remove_file(path)?;
-                }
-            }
-            sync_dir(&self.dir.join("indexes"))?;
-        }
-        Ok(())
+        remove_unkept(
+            &self.dir.join("objects"),
+            ".txt",
+            |hash| keep.contains(hash),
+            |file, hash| Ok(file.metadata()?.len() <= MAX_OBJECT && hash_file(file)? == hash),
+        )?;
+        remove_unkept(
+            &self.dir.join("indexes"),
+            ".bin",
+            |hash| pins.contains_key(&format!("index:{hash}")),
+            owned_index,
+        )
     }
 
     fn cleanup_staging(&self) -> Result<()> {
@@ -864,10 +806,7 @@ impl Store {
         previous: Vec<String>,
         max_disk: u64,
     ) -> Result<CommitOutcome> {
-        ensure!(
-            !self.uncertain,
-            "catalog durability requires reconciliation"
-        );
+        self.ensure_certain()?;
         let target = self.target_catalog(current, previous)?;
         ensure!(self.target_fits(&target, max_disk)?, DiskLimit);
         let quota = std::mem::replace(&mut self.quota, max_disk);
@@ -1018,16 +957,39 @@ fn check_private_dir(path: &Path) -> Result<()> {
     private_permissions(&metadata, 0o700)?;
     Ok(())
 }
+fn remove_unkept(
+    dir: &Path,
+    suffix: &str,
+    mut keep: impl FnMut(&str) -> bool,
+    mut owned: impl FnMut(&mut File, &str) -> Result<bool>,
+) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let Some(hash) = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_suffix(suffix))
+            .filter(|s| valid_hash(s))
+        else {
+            continue;
+        };
+        if keep(hash) {
+            continue;
+        }
+        let Some(mut file) = checked_open(&path, false)? else {
+            continue;
+        };
+        if owned(&mut file, hash)? {
+            fs::remove_file(path)?;
+        }
+    }
+    sync_dir(dir)
+}
+
 fn sync_dir(path: &Path) -> Result<()> {
     File::open(path)?
         .sync_all()
         .context("synchronize subscription directory")
-}
-fn valid_hash(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 fn random_hex() -> String {
     format!("{:x}", Sha256::digest(rand::random::<[u8; 32]>()))

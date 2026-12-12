@@ -117,6 +117,19 @@ pub struct DohConfig {
     pub http3: bool,
 }
 
+pub(crate) fn is_valid_hostname(host: &str) -> bool {
+    host.len() <= 253
+        && host.split('.').all(|part| {
+            !part.is_empty()
+                && part.len() <= 63
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
 pub fn public_host(value: &str) -> Result<String> {
     ensure!(
         !value.is_empty() && value == value.trim(),
@@ -137,14 +150,7 @@ pub fn public_host(value: &str) -> Result<String> {
         .map_err(|_| anyhow::anyhow!("web.public_host is not a valid domain"))?
         .to_ascii_lowercase();
     ensure!(
-        name.len() <= 253
-            && name.split('.').all(|part| !part.is_empty()
-                && part.len() <= 63
-                && !part.starts_with('-')
-                && !part.ends_with('-')
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')),
+        is_valid_hostname(&name),
         "web.public_host is not a valid domain"
     );
     Ok(name)
@@ -524,14 +530,114 @@ impl Config {
     }
 
     pub fn classify_change(&self, next: &Self, running: bool) -> ChangeImpact {
-        let (self_restart, self_hot, self_cache, _self_updates) = self.change_partitions();
-        let (next_restart, next_hot, next_cache, _next_updates) = next.change_partitions();
+        fn partitions(
+            cfg: &Config,
+        ) -> (
+            impl PartialEq + '_,
+            impl PartialEq + '_,
+            impl PartialEq + '_,
+        ) {
+            let Config {
+                listen,
+                upstreams,
+                resolution,
+                recursion,
+                query_log,
+                storage,
+                statistics,
+                updates: _,
+                query_timeout_ms,
+                tcp_io_timeout_ms,
+                shutdown_grace_ms,
+                max_inflight,
+                max_tcp_connections,
+                source_limits,
+                ecs,
+                cache:
+                    CacheConfig {
+                        persistence,
+                        enabled,
+                        max_entries,
+                        max_bytes,
+                        max_variants,
+                        max_ttl_secs,
+                        negative_ttl_cap_secs,
+                        servfail_ttl_secs,
+                        shards,
+                        negative_percent,
+                        prefetch,
+                        stale,
+                        ecs_sharing,
+                        rules,
+                    },
+                filter,
+                filter_subscriptions,
+                coalescing,
+                metrics,
+                dot,
+                doh,
+                doq,
+                web,
+                filter_file,
+                admin_listen,
+            } = cfg;
+            (
+                (
+                    (
+                        listen,
+                        upstreams,
+                        resolution,
+                        recursion,
+                        query_timeout_ms,
+                        tcp_io_timeout_ms,
+                    ),
+                    (
+                        shutdown_grace_ms,
+                        max_inflight,
+                        max_tcp_connections,
+                        source_limits,
+                        ecs,
+                        coalescing,
+                    ),
+                    (metrics, dot, doh, doq, web, admin_listen),
+                ),
+                (
+                    query_log,
+                    storage,
+                    statistics,
+                    filter,
+                    filter_file,
+                    filter_subscriptions,
+                    persistence,
+                ),
+                (
+                    (
+                        enabled,
+                        max_entries,
+                        max_bytes,
+                        max_variants,
+                        max_ttl_secs,
+                        negative_ttl_cap_secs,
+                        servfail_ttl_secs,
+                    ),
+                    (
+                        shards,
+                        negative_percent,
+                        prefetch,
+                        stale,
+                        ecs_sharing,
+                        rules,
+                    ),
+                ),
+            )
+        }
+        let (self_restart, self_hot, self_cache) = partitions(self);
+        let (next_restart, next_hot, next_cache) = partitions(next);
         if self_restart != next_restart {
             return ChangeImpact::Restart;
         }
         let replace_cache = self_cache != next_cache;
-        let hot_changed = replace_cache || self_hot != next_hot;
-        if !hot_changed {
+        if !replace_cache && self_hot == next_hot {
             return ChangeImpact::UpdatesOnly;
         }
         if running {
@@ -540,157 +646,6 @@ impl Config {
             ChangeImpact::Restart
         }
     }
-
-    fn change_partitions(
-        &self,
-    ) -> (
-        RestartPartition<'_>,
-        HotPartition<'_>,
-        CacheBehaviorPartition<'_>,
-        &UpdatesConfig,
-    ) {
-        let Self {
-            listen,
-            upstreams,
-            resolution,
-            recursion,
-            query_log,
-            storage,
-            statistics,
-            updates,
-            query_timeout_ms,
-            tcp_io_timeout_ms,
-            shutdown_grace_ms,
-            max_inflight,
-            max_tcp_connections,
-            source_limits,
-            ecs,
-            cache,
-            filter,
-            filter_subscriptions,
-            coalescing,
-            metrics,
-            dot,
-            doh,
-            doq,
-            web,
-            filter_file,
-            admin_listen,
-        } = self;
-        let CacheConfig {
-            persistence: cache_persistence,
-            enabled: cache_enabled,
-            max_entries,
-            max_bytes,
-            max_variants,
-            max_ttl_secs,
-            negative_ttl_cap_secs,
-            servfail_ttl_secs,
-            shards,
-            negative_percent,
-            prefetch,
-            stale,
-            ecs_sharing,
-            rules,
-        } = cache;
-        (
-            RestartPartition {
-                listen,
-                upstreams,
-                resolution,
-                recursion,
-                query_timeout_ms,
-                tcp_io_timeout_ms,
-                shutdown_grace_ms,
-                max_inflight,
-                max_tcp_connections,
-                source_limits,
-                ecs,
-                coalescing,
-                metrics,
-                dot,
-                doh,
-                doq,
-                web,
-                admin_listen,
-            },
-            HotPartition {
-                query_log,
-                storage,
-                statistics,
-                filter,
-                filter_file,
-                filter_subscriptions,
-                cache_persistence,
-            },
-            CacheBehaviorPartition {
-                cache_enabled,
-                max_entries,
-                max_bytes,
-                max_variants,
-                max_ttl_secs,
-                negative_ttl_cap_secs,
-                servfail_ttl_secs,
-                shards,
-                negative_percent,
-                prefetch,
-                stale,
-                ecs_sharing,
-                rules,
-            },
-            updates,
-        )
-    }
-}
-
-#[derive(PartialEq, Eq)]
-struct RestartPartition<'a> {
-    listen: &'a SocketAddr,
-    upstreams: &'a crate::upstreams::Settings,
-    resolution: &'a ResolutionConfig,
-    recursion: &'a crate::recursion::Settings,
-    query_timeout_ms: &'a u64,
-    tcp_io_timeout_ms: &'a u64,
-    shutdown_grace_ms: &'a u64,
-    max_inflight: &'a usize,
-    max_tcp_connections: &'a usize,
-    source_limits: &'a crate::limits::Settings,
-    ecs: &'a EcsConfig,
-    coalescing: &'a CoalescingConfig,
-    metrics: &'a MetricsConfig,
-    dot: &'a Option<crate::tls::ListenerConfig>,
-    doh: &'a Option<DohConfig>,
-    doq: &'a Option<crate::tls::ListenerConfig>,
-    web: &'a Option<WebConfig>,
-    admin_listen: &'a Option<SocketAddr>,
-}
-
-#[derive(PartialEq, Eq)]
-struct HotPartition<'a> {
-    query_log: &'a crate::query_log::Settings,
-    storage: &'a crate::storage::Settings,
-    statistics: &'a crate::storage::StatisticsSettings,
-    filter: &'a crate::policy::LocalRules,
-    filter_file: &'a Option<PathBuf>,
-    filter_subscriptions: &'a crate::filter_subscriptions::settings::Settings,
-    cache_persistence: &'a CachePersistenceConfig,
-}
-
-#[derive(PartialEq, Eq)]
-struct CacheBehaviorPartition<'a> {
-    cache_enabled: &'a bool,
-    max_entries: &'a usize,
-    max_bytes: &'a usize,
-    max_variants: &'a usize,
-    max_ttl_secs: &'a u32,
-    negative_ttl_cap_secs: &'a u32,
-    servfail_ttl_secs: &'a u32,
-    shards: &'a usize,
-    negative_percent: &'a u8,
-    prefetch: &'a PrefetchConfig,
-    stale: &'a StaleConfig,
-    ecs_sharing: &'a EcsSharingConfig,
-    rules: &'a Vec<CacheRule>,
 }
 
 #[cfg(test)]

@@ -90,9 +90,13 @@ impl Context {
                 },
             ));
         }
-        let peer = match peer {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(peer, IpAddr::V4),
-            _ => peer,
+        let peer = peer.to_canonical();
+        let cap = |addr: IpAddr| {
+            if addr.is_ipv4() {
+                config.ipv4_prefix
+            } else {
+                config.ipv6_prefix
+            }
         };
         let (address, source) = if let Some(ecs) = incoming {
             let network =
@@ -100,21 +104,9 @@ impl Context {
             if ecs.source_prefix() > 0 && !network.contains(&peer) {
                 return Err(ResponseCode::Refused);
             }
-            let cap = if ecs.addr().is_ipv4() {
-                config.ipv4_prefix
-            } else {
-                config.ipv6_prefix
-            };
-            (ecs.addr(), ecs.source_prefix().min(cap))
+            (ecs.addr(), ecs.source_prefix().min(cap(ecs.addr())))
         } else {
-            (
-                peer,
-                if peer.is_ipv4() {
-                    config.ipv4_prefix
-                } else {
-                    config.ipv6_prefix
-                },
-            )
+            (peer, cap(peer))
         };
         let network = IpNet::new(address, source)
             .map_err(|_| ResponseCode::FormErr)?

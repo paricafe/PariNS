@@ -47,17 +47,22 @@ impl Dir {
         Ok(Self { fd })
     }
     pub fn child(&self, name: &str) -> Result<Self> {
+        self.open_child(name, true)
+    }
+    pub fn open_child(&self, name: &str, root_owned: bool) -> Result<Self> {
         let fd = fs::openat(
             &self.fd,
             name,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )?;
-        let stat = fs::fstat(&fd)?;
-        ensure!(
-            stat.st_uid == 0 && stat.st_mode & 0o022 == 0,
-            "untrusted child directory"
-        );
+        if root_owned {
+            let stat = fs::fstat(&fd)?;
+            ensure!(
+                stat.st_uid == 0 && stat.st_mode & 0o022 == 0,
+                "untrusted child directory"
+            );
+        }
         Ok(Self { fd })
     }
     pub fn create_dir(&self, name: &str, mode: u32) -> Result<Self> {

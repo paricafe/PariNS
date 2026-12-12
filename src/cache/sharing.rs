@@ -58,7 +58,7 @@ struct Sample {
     expires: Instant,
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct Class {
     key: Key,
     ipv4: bool,
@@ -150,30 +150,10 @@ impl Table {
         };
         match &mut *phase {
             Phase::Revoked { until } if *until > now => unchanged,
-            Phase::Revoked { .. } => {
-                if let Some(fingerprint) = fingerprint {
-                    *phase = Phase::Observing {
-                        fingerprint,
-                        samples: sample.into_iter().collect(),
-                    };
-                }
-                unchanged
-            }
-            Phase::Shared { since, .. }
-                if now.saturating_duration_since(*since) >= SHARED_MAX_AGE =>
-            {
-                if let Some(fingerprint) = fingerprint {
-                    *phase = Phase::Observing {
-                        fingerprint,
-                        samples: sample.into_iter().collect(),
-                    };
-                }
-                unchanged
-            }
             Phase::Shared {
                 fingerprint: shared,
-                ..
-            } => {
+                since,
+            } if now.saturating_duration_since(*since) < SHARED_MAX_AGE => {
                 if fingerprint == Some(*shared) {
                     Observation {
                         scope: Scope::Learned { ipv4: class.ipv4 },
@@ -182,6 +162,15 @@ impl Table {
                 } else {
                     revoke(phase)
                 }
+            }
+            Phase::Revoked { .. } | Phase::Shared { .. } => {
+                if let Some(fingerprint) = fingerprint {
+                    *phase = Phase::Observing {
+                        fingerprint,
+                        samples: sample.into_iter().collect(),
+                    };
+                }
+                unchanged
             }
             Phase::Observing {
                 fingerprint: observed,
@@ -290,10 +279,7 @@ impl Table {
                     && kind.is_none_or(|k| class.key.kind == k)
                     && family.is_none_or(|ipv4| class.ipv4 == ipv4)
             })
-            .map(|(class, _)| Class {
-                key: class.key.clone(),
-                ipv4: class.ipv4,
-            })
+            .map(|(class, _)| class.clone())
             .collect();
         for class in matched {
             self.records.pop(&class);

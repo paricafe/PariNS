@@ -166,16 +166,10 @@ async fn run() -> Result<()> {
     let report =
         parins::runtime_lifecycle::restore(snapshot, resolver.cache(), fingerprint).await?;
     eprintln!("PariNS cache restore: {}", serde_json::to_string(&report)?);
-    if server
-        .listeners()
-        .serving(parins::server::ListenerKind::Dns)
-    {
-        eprintln!("PariNS listening on {} (UDP/TCP)", server.local_addr());
-    }
     for listener in server.listeners().snapshot() {
         use parins::server::{ListenerKind, ListenerState};
         let protocol = match listener.kind {
-            ListenerKind::Dns => continue,
+            ListenerKind::Dns => "UDP/TCP",
             ListenerKind::Admin => "local metrics",
             ListenerKind::Dot => "dot",
             ListenerKind::Doh => "doh",

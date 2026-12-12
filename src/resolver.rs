@@ -362,12 +362,11 @@ impl Resolver {
             Source::Forward(_) => Vec::new(),
         }
     }
+    fn generation(&self) -> std::sync::RwLockReadGuard<'_, Arc<Generation>> {
+        self.generation.read().expect("cache generation poisoned")
+    }
     pub fn refresh_metrics(&self) -> Vec<(&'static str, &'static str, u64, bool)> {
-        let generation = self
-            .generation
-            .read()
-            .expect("cache generation poisoned")
-            .clone();
+        let generation = self.generation().clone();
         let refresh = generation.refresh.snapshot();
         let (useful, unused) = generation.cache.refresh_outcomes();
         vec![
@@ -461,11 +460,7 @@ impl Resolver {
     }
 
     pub fn cache(&self) -> Arc<Cache> {
-        self.generation
-            .read()
-            .expect("cache generation poisoned")
-            .cache
-            .clone()
+        self.generation().cache.clone()
     }
 
     pub fn replace_cache(&self, config: CacheConfig) {
@@ -479,20 +474,12 @@ impl Resolver {
     }
 
     pub fn refresh_snapshot(&self) -> RefreshSnapshot {
-        self.generation
-            .read()
-            .expect("cache generation poisoned")
-            .refresh
-            .snapshot()
+        self.generation().refresh.snapshot()
     }
 
     pub async fn shutdown_refresh(&self) {
         self.upstream.shutdown();
-        let generation = self
-            .generation
-            .read()
-            .expect("cache generation poisoned")
-            .clone();
+        let generation = self.generation().clone();
         generation.refresh.shutdown().await;
         let retired =
             std::mem::take(&mut *self.retired_refresh.lock().expect("retired refresh lock"));
@@ -509,11 +496,7 @@ impl Resolver {
     ) -> Option<Reply> {
         let policy_generation = self.policy.snapshot();
         let policy = &policy_generation.policy;
-        let generation = self
-            .generation
-            .read()
-            .expect("cache generation poisoned")
-            .clone();
+        let generation = self.generation().clone();
         let cache = generation.cache.clone();
         let epoch = cache.epoch();
         let query = match request {
@@ -562,7 +545,7 @@ impl Resolver {
         let cached = cache.lookup_with_decision(&query, context.outgoing, Instant::now(), false);
         self.metrics.record_cache_lookup(cached.decision);
         trace.cache_lookup = Some(cached.decision);
-        if let Some(mut hit) = cached.hit {
+        let (stale_eligible, response) = if let Some(mut hit) = cached.hit {
             trace.cache_scope = Some(hit.scope.tag());
             trace.cache = Some(if hit.failure.is_some() {
                 "servfail"
@@ -606,128 +589,94 @@ impl Resolver {
                     },
                 );
             }
-            if hit.failure == Some(Failure::StaleFallback)
-                && let crate::cache::LookupResult {
-                    hit: Some(stale),
-                    decision,
-                } = cache.lookup_with_decision(&query, context.outgoing, Instant::now(), true)
-            {
-                self.metrics.record_cache_lookup(decision);
-                trace.cache_lookup = Some(decision);
-                trace.cache_scope = Some(stale.scope.tag());
-                trace.cache = Some(if stale.stale { "stale" } else { "fresh" });
-                hit = stale;
-            }
-            let mut authentic = self.authentic(&query, hit.authentic);
-            let (mut message, scope) = (hit.message, hit.scope);
-            if let Some(block) = policy.apply_response(&query, &mut message) {
-                trace.cache = Some("blocked");
-                trace.block = Some(block);
-                self.metrics.inc(Counter::ResponseBlocked);
-                authentic = false;
-            }
-            context.finish(&query, &mut message, scope.reply_scope(context.outgoing));
-            message.metadata.authentic_data = authentic;
-            return Some(Reply {
-                message,
-                udp_limit,
-                padding,
-            });
-        }
-        self.metrics.inc(Counter::CacheMisses);
-        let wire_query = outbound.clone();
-        let sent = Arc::new(AtomicBool::new(false));
-        let exchange = Exchange {
-            upstream: self.upstream.clone(),
-            timeout: self.timeout,
-            cache: cache.clone(),
-            query: query.clone(),
-            context: context.clone(),
-            outbound,
-            epoch,
-            metrics: self.metrics.clone(),
-            trace_enabled: self.query_log.begin().is_some(),
-            sent: sent.clone(),
-        };
-        let work = exchange.run(false).boxed();
-        let flights = generation.flights(epoch, &self.coalescing);
-        let result = match flights.join(&wire_query, work, sent) {
-            Ok((hold, role, sent)) => {
-                self.metrics.inc(flight_counter(&role));
-                let mut waiting = Waiting {
-                    hold: Some(hold),
-                    sent,
-                    fill: (cached.decision.outcome == LookupOutcome::Miss).then(|| Fill {
-                        refresh: &generation.refresh,
-                        query: &wire_query,
-                        epoch,
-                        config: &cache.config().prefetch,
-                    }),
-                };
-                let result = waiting.result().await;
-                if !result.cached {
-                    use crate::query_log::UpstreamRelation as Relation;
-                    trace.upstream_relation = Some(match role {
-                        Role::Leader => Relation::Leader,
-                        Role::Bypass => Relation::Bypass,
-                        Role::Joined if result.prefetch => Relation::PrefetchFollower,
-                        Role::Joined => Relation::Follower,
-                    });
-                }
-                result
-            }
-            Err(()) => {
-                self.metrics.inc(Counter::FlightRejected);
-                Answer {
-                    response: Err(()),
-                    stale_eligible: false,
-                    admitted: false,
-                    upstream: None,
-                    outgoing_ecs: None,
-                    cached: false,
-                    cache_store: None,
-                    cache_scope: None,
-                    upstream_trace: None,
-                    failure_stage: None,
-                    failure_reason: None,
-                    prefetch: false,
-                }
-            }
-        };
-        trace.cache = Some(if result.cached {
-            if matches!(&result.response, Ok((m, _)) if m.response_code == ResponseCode::ServFail) {
-                "servfail"
-            } else {
-                "fresh"
-            }
-        } else if result.response.is_err() {
-            "error"
+            hit.message.metadata.authentic_data = hit.authentic;
+            (
+                hit.failure == Some(Failure::StaleFallback),
+                Ok((hit.message, hit.scope.reply_scope(context.outgoing))),
+            )
         } else {
-            "upstream"
-        });
-        trace.upstream = result.upstream;
-        trace.outgoing_ecs = result.outgoing_ecs;
-        trace.cache_store = result.cache_store;
-        trace.cache_scope = result.cache_scope;
-        trace.upstream_trace = result.upstream_trace;
-        trace.failure_stage = result.failure_stage;
-        trace.failure_reason = result.failure_reason;
-        let fallback = result
-            .stale_eligible
-            .then(|| cache.lookup_with_decision(&query, context.outgoing, Instant::now(), true));
-        let response = match fallback {
-            Some(crate::cache::LookupResult {
+            self.metrics.inc(Counter::CacheMisses);
+            let wire_query = outbound.clone();
+            let sent = Arc::new(AtomicBool::new(false));
+            let exchange = Exchange {
+                upstream: self.upstream.clone(),
+                timeout: self.timeout,
+                cache: cache.clone(),
+                query: query.clone(),
+                context: context.clone(),
+                outbound,
+                epoch,
+                metrics: self.metrics.clone(),
+                trace_enabled: self.query_log.begin().is_some(),
+                sent: sent.clone(),
+            };
+            let work = exchange.run(false).boxed();
+            let flights = generation.flights(epoch, &self.coalescing);
+            let result = match flights.join(&wire_query, work, sent) {
+                Ok((hold, role, sent)) => {
+                    self.metrics.inc(flight_counter(&role));
+                    let mut waiting = Waiting {
+                        hold: Some(hold),
+                        sent,
+                        fill: (cached.decision.outcome == LookupOutcome::Miss).then(|| Fill {
+                            refresh: &generation.refresh,
+                            query: &wire_query,
+                            epoch,
+                            config: &cache.config().prefetch,
+                        }),
+                    };
+                    let result = waiting.result().await;
+                    if !result.cached {
+                        use crate::query_log::UpstreamRelation as Relation;
+                        trace.upstream_relation = Some(match role {
+                            Role::Leader => Relation::Leader,
+                            Role::Bypass => Relation::Bypass,
+                            Role::Joined if result.prefetch => Relation::PrefetchFollower,
+                            Role::Joined => Relation::Follower,
+                        });
+                    }
+                    result
+                }
+                Err(()) => {
+                    self.metrics.inc(Counter::FlightRejected);
+                    Answer::default()
+                }
+            };
+            trace.cache = Some(if result.cached {
+                if matches!(&result.response, Ok((m, _)) if m.response_code == ResponseCode::ServFail)
+                {
+                    "servfail"
+                } else {
+                    "fresh"
+                }
+            } else if result.response.is_err() {
+                "error"
+            } else {
+                "upstream"
+            });
+            trace.upstream = result.upstream;
+            trace.outgoing_ecs = result.outgoing_ecs;
+            trace.cache_store = result.cache_store;
+            trace.cache_scope = result.cache_scope;
+            trace.upstream_trace = result.upstream_trace;
+            trace.failure_stage = result.failure_stage;
+            trace.failure_reason = result.failure_reason;
+            (result.stale_eligible, result.response)
+        };
+        let response = if stale_eligible
+            && let crate::cache::LookupResult {
                 hit: Some(mut hit),
                 decision,
-            }) => {
-                self.metrics.record_cache_lookup(decision);
-                trace.cache_lookup = Some(decision);
-                trace.cache_scope = Some(hit.scope.tag());
-                trace.cache = Some(if hit.stale { "stale" } else { "fresh" });
-                hit.message.metadata.authentic_data = hit.authentic;
-                Ok((hit.message, hit.scope.reply_scope(context.outgoing)))
-            }
-            _ => result.response,
+            } = cache.lookup_with_decision(&query, context.outgoing, Instant::now(), true)
+        {
+            self.metrics.record_cache_lookup(decision);
+            trace.cache_lookup = Some(decision);
+            trace.cache_scope = Some(hit.scope.tag());
+            trace.cache = Some(if hit.stale { "stale" } else { "fresh" });
+            hit.message.metadata.authentic_data = hit.authentic;
+            Ok((hit.message, hit.scope.reply_scope(context.outgoing)))
+        } else {
+            response
         };
         let (mut message, scope) = response.unwrap_or_else(|()| {
             (
@@ -751,9 +700,7 @@ impl Resolver {
             padding,
         })
     }
-}
 
-impl Resolver {
     fn authentic(&self, query: &Message, validated: bool) -> bool {
         self.upstream.authenticates()
             && validated
@@ -849,16 +796,10 @@ impl Exchange {
             return Answer {
                 response: Ok((message, hit.scope.reply_scope(self.context.outgoing))),
                 stale_eligible: hit.failure == Some(Failure::StaleFallback),
-                admitted: false,
-                upstream: None,
-                outgoing_ecs: None,
                 cached: true,
-                cache_store: None,
                 cache_scope: Some(hit.scope.tag()),
-                upstream_trace: None,
-                failure_stage: None,
-                failure_reason: None,
                 prefetch: refreshing,
+                ..Answer::default()
             };
         }
         let _timer = self.metrics.track(Timer::Upstream);
@@ -937,100 +878,82 @@ impl Exchange {
                         .map(|a| (a.stage, a.reason))
                 })
                 .flatten();
-        match result {
-            Ok(response) => {
-                let decision = self.context.response_scope(&response);
-                let servfail = response.response_code == ResponseCode::ServFail;
-                let store = (!retried).then(|| {
-                    let scope = if decision.supersede.is_some() {
-                        decision.supersede.filter(|_| !servfail)
-                    } else if servfail {
-                        self.context.source_scope()
-                    } else {
-                        decision.cache
-                    };
-                    let store = scope.map_or_else(
-                        || self.cache.record_unusable_scope(),
-                        |scope| {
-                            if servfail {
-                                self.cache.insert_failure_if_epoch(
-                                    &self.query,
-                                    &response,
-                                    scope,
-                                    Instant::now(),
-                                    self.epoch,
-                                    if bogus {
-                                        Failure::Final
-                                    } else {
-                                        Failure::StaleFallback
-                                    },
-                                )
-                            } else if decision.supersede.is_some() {
-                                self.cache.supersede_narrower_if_epoch(
-                                    &self.query,
-                                    &response,
-                                    scope,
-                                    Instant::now(),
-                                    self.epoch,
-                                )
-                            } else if refreshing {
-                                self.cache.insert_refresh_if_epoch(
-                                    &self.query,
-                                    &response,
-                                    scope,
-                                    Instant::now(),
-                                    self.epoch,
-                                )
-                            } else {
-                                self.cache.insert_decision_if_epoch(
-                                    &self.query,
-                                    &response,
-                                    scope,
-                                    Instant::now(),
-                                    self.epoch,
-                                )
-                            }
-                        },
-                    );
-                    self.metrics.record_cache_store(store);
-                    store
-                });
-                let admitted = !servfail && store.is_some_and(|store| store.admitted());
-                let scope = if retried { None } else { decision.reply };
-                Answer {
-                    response: Ok((response, scope)),
-                    admitted,
-                    stale_eligible: failed && !retried && !bogus,
-                    upstream: endpoint,
-                    outgoing_ecs: crate::query_log::subnet(&self.outbound),
-                    cached: false,
-                    cache_store: store,
-                    cache_scope: if retried {
-                        None
-                    } else {
-                        decision.cache.map(|scope| scope.tag())
+        let mut answer = Answer {
+            stale_eligible: !retried,
+            upstream: endpoint,
+            outgoing_ecs: crate::query_log::subnet(&self.outbound),
+            upstream_trace,
+            failure_stage: failure.map(|f| f.0),
+            failure_reason: failure.and_then(|f| f.1),
+            prefetch: refreshing,
+            ..Answer::default()
+        };
+        if let Ok(response) = result {
+            let decision = self.context.response_scope(&response);
+            let servfail = response.response_code == ResponseCode::ServFail;
+            let store = (!retried).then(|| {
+                let scope = if decision.supersede.is_some() {
+                    decision.supersede.filter(|_| !servfail)
+                } else if servfail {
+                    self.context.source_scope()
+                } else {
+                    decision.cache
+                };
+                let store = scope.map_or_else(
+                    || self.cache.record_unusable_scope(),
+                    |scope| {
+                        if servfail {
+                            self.cache.insert_failure_if_epoch(
+                                &self.query,
+                                &response,
+                                scope,
+                                Instant::now(),
+                                self.epoch,
+                                if bogus {
+                                    Failure::Final
+                                } else {
+                                    Failure::StaleFallback
+                                },
+                            )
+                        } else if decision.supersede.is_some() {
+                            self.cache.supersede_narrower_if_epoch(
+                                &self.query,
+                                &response,
+                                scope,
+                                Instant::now(),
+                                self.epoch,
+                            )
+                        } else if refreshing {
+                            self.cache.insert_refresh_if_epoch(
+                                &self.query,
+                                &response,
+                                scope,
+                                Instant::now(),
+                                self.epoch,
+                            )
+                        } else {
+                            self.cache.insert_decision_if_epoch(
+                                &self.query,
+                                &response,
+                                scope,
+                                Instant::now(),
+                                self.epoch,
+                            )
+                        }
                     },
-                    upstream_trace,
-                    failure_stage: failure.map(|f| f.0),
-                    failure_reason: failure.and_then(|f| f.1),
-                    prefetch: refreshing,
-                }
-            }
-            Err(_) => Answer {
-                response: Err(()),
-                admitted: false,
-                stale_eligible: !retried,
-                upstream: endpoint,
-                outgoing_ecs: crate::query_log::subnet(&self.outbound),
-                cached: false,
-                cache_store: None,
-                cache_scope: None,
-                upstream_trace,
-                failure_stage: failure.map(|f| f.0),
-                failure_reason: failure.and_then(|f| f.1),
-                prefetch: refreshing,
-            },
+                );
+                self.metrics.record_cache_store(store);
+                store
+            });
+            answer.admitted = !servfail && store.is_some_and(|store| store.admitted());
+            answer.stale_eligible = failed && !retried && !bogus;
+            answer.cache_store = store;
+            answer.cache_scope = (!retried)
+                .then(|| decision.cache.map(|scope| scope.tag()))
+                .flatten();
+            answer.response = Ok((response, if retried { None } else { decision.reply }));
         }
+        answer
     }
 }
 

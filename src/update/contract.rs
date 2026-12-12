@@ -67,20 +67,21 @@ pub enum ContractError {
     ManualRequired,
     NotNewer,
 }
+impl ContractError {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::InvalidVersion => "invalid_version",
+            Self::InvalidManifest => "invalid_manifest",
+            Self::ReleaseIncomplete => "release_incomplete",
+            Self::ReleaseChanged => "release_changed",
+            Self::ManualRequired => "manual_upgrade_required",
+            Self::NotNewer => "not_newer",
+        }
+    }
+}
 impl fmt::Display for ContractError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}",
-            match self {
-                Self::InvalidVersion => "invalid_version",
-                Self::InvalidManifest => "invalid_manifest",
-                Self::ReleaseIncomplete => "release_incomplete",
-                Self::ReleaseChanged => "release_changed",
-                Self::ManualRequired => "manual_upgrade_required",
-                Self::NotNewer => "not_newer",
-            }
-        )
+        f.write_str(self.code())
     }
 }
 impl std::error::Error for ContractError {}
@@ -145,7 +146,7 @@ pub struct GithubRelease {
 pub fn valid_sha256(value: &str) -> bool {
     valid_hex(value, 64)
 }
-fn valid_hex(value: &str, length: usize) -> bool {
+pub(crate) fn valid_hex(value: &str, length: usize) -> bool {
     value.len() == length
         && value
             .bytes()

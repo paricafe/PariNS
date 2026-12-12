@@ -121,19 +121,13 @@ where
         .await??;
     let permit = shared.protected_mutation_permit(headers, &transport)?;
     let headers = headers.clone();
-    tokio::spawn(async move {
-        let _permit = permit;
+    super::run_with_permit(permit, async move {
         let manager = shared.manager.clone().lock_owned().await;
         shared.authorized(&headers, &transport)?;
         if !verified.matches(manager.saved.as_ref()) {
-            return Err(error(
-                StatusCode::UNAUTHORIZED,
-                "UNAUTHORIZED",
-                "Sign in required",
-            ));
+            return Err(super::unauthorized());
         }
         commit(shared, manager, prepared).await
     })
     .await
-    .map_err(|_| internal())?
 }

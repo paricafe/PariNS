@@ -86,13 +86,8 @@ impl Snapshot {
         let mut candidate = Self::describe(config, address)?;
         let mut sources = config.certificate_sources();
         sources.doh_public_host = candidate.public_host.clone();
-        let certificates = tls::CertificateSet::prepare(sources).map_err(|error| {
-            if error.is::<tls::ManagementNameMismatch>() {
-                error
-            } else {
-                CertificateInvalid(error).into()
-            }
-        })?;
+        let certificates =
+            tls::CertificateSet::prepare(sources).map_err(CertificateInvalid::wrap)?;
         if candidate.scheme == Scheme::Https {
             candidate.tls =
                 Some(certificates.server_config(tls::CertificateRole::Doh, &[b"http/1.1"])?);
@@ -103,6 +98,16 @@ impl Snapshot {
 
     pub fn view(&self) -> Value {
         json!({"scheme":self.scheme.as_str(),"origin":self.origin})
+    }
+
+    pub fn certificate_status(&self, last_reload: &Option<Value>) -> Value {
+        let mut value = self
+            .certificates
+            .as_ref()
+            .map(|set| json!(set.summary()))
+            .unwrap_or_else(|| json!({"certificate_generation":0,"roles":[]}));
+        value["last_reload"] = json!(last_reload);
+        value
     }
 
     pub fn change(&self, next: &Self, request_host: &str, address: SocketAddr) -> Value {
@@ -130,6 +135,16 @@ impl Snapshot {
 
 #[derive(Debug)]
 pub(super) struct CertificateInvalid(pub anyhow::Error);
+
+impl CertificateInvalid {
+    pub fn wrap(error: anyhow::Error) -> anyhow::Error {
+        if error.is::<tls::ManagementNameMismatch>() || error.is::<Self>() {
+            error
+        } else {
+            Self(error).into()
+        }
+    }
+}
 
 impl fmt::Display for CertificateInvalid {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

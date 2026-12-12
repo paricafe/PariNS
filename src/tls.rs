@@ -20,13 +20,12 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    task::JoinSet,
     time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
-use crate::{ingress::Ingress, metrics::Counter, protocol, transport::tcp, upstreams::not_sent};
+use crate::{ingress::Ingress, protocol, transport::tcp, upstreams::not_sent};
 
 mod pool;
 pub use pool::PoolSettings;
@@ -63,11 +62,18 @@ pub fn server_config(files: &TlsFiles, alpn: &[&[u8]]) -> Result<Arc<ServerConfi
 }
 
 pub fn server_config_with_key(key: Arc<CertifiedKey>, alpn: &[&[u8]]) -> Result<Arc<ServerConfig>> {
+    server_config_with_resolver(Arc::new(FixedIdentity(key)), alpn)
+}
+
+pub(super) fn server_config_with_resolver(
+    resolver: Arc<dyn ResolvesServerCert>,
+    alpn: &[&[u8]],
+) -> Result<Arc<ServerConfig>> {
     let mut config =
         ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
-            .with_cert_resolver(Arc::new(FixedIdentity(key)));
+            .with_cert_resolver(resolver);
     config.alpn_protocols = alpn.iter().map(|name| name.to_vec()).collect();
     Ok(Arc::new(config))
 }
@@ -223,16 +229,13 @@ impl Upstream {
         address: SocketAddr,
         scope: Option<&crate::upstreams::diagnostics::AttemptScope>,
     ) -> Result<Message> {
-        use crate::upstreams::diagnostics::{ActualProtocol, ConnectionUse, Stage};
-        let mut attempt = scope.map(|scope| scope.start(Some(ActualProtocol::Dot)));
-        let mark = |attempt: &mut Option<crate::upstreams::diagnostics::Attempt>, used| {
-            if let Some(attempt) = attempt {
-                attempt.connection(used);
-            }
+        use crate::upstreams::diagnostics::{
+            ActualProtocol, ConnectionUse, OptionalAttempt, Stage,
         };
+        let mut attempt = OptionalAttempt::start(scope, ActualProtocol::Dot);
         let result = async {
             let Some(pool) = &self.pool else {
-                mark(&mut attempt, ConnectionUse::New);
+                attempt.connection(ConnectionUse::New);
                 return transaction(
                     &mut self
                         .connect(address, &mut attempt)
@@ -243,18 +246,15 @@ impl Upstream {
                 )
                 .await;
             };
-            client_stage(&mut attempt, Stage::Wait);
+            attempt.stage(Stage::Wait);
             let mut slot = pool.checkout(address).await;
             let cached = slot.take();
             let reused = cached.is_some();
-            mark(
-                &mut attempt,
-                if reused {
-                    ConnectionUse::Reused
-                } else {
-                    ConnectionUse::New
-                },
-            );
+            attempt.connection(if reused {
+                ConnectionUse::Reused
+            } else {
+                ConnectionUse::New
+            });
             let mut stream = match cached {
                 Some(idle) => idle.stream,
                 None => self
@@ -266,15 +266,13 @@ impl Upstream {
                 Ok(response) => response,
                 Err(error) if reused && error.is::<ClosedBeforeResponse>() => {
                     drop(stream);
-                    if let Some(attempt) = &mut attempt {
-                        attempt.finish(&Err::<(), _>(error));
-                    }
+                    attempt.finish(&Err::<(), _>(error));
                     ensure!(
                         scope.is_none_or(|scope| scope.remaining()),
                         "DoT deadline exhausted before reconnect"
                     );
-                    attempt = scope.map(|scope| scope.start(Some(ActualProtocol::Dot)));
-                    mark(&mut attempt, ConnectionUse::New);
+                    attempt = OptionalAttempt::start(scope, ActualProtocol::Dot);
+                    attempt.connection(ConnectionUse::New);
                     stream = self.connect(address, &mut attempt).await?;
                     transaction(&mut stream, query, &mut attempt).await?
                 }
@@ -288,26 +286,24 @@ impl Upstream {
             Ok(response)
         }
         .await;
-        if let Some(attempt) = &mut attempt {
-            attempt.finish(&result);
-        }
+        attempt.finish(&result);
         result
     }
 
     async fn connect(
         &self,
         address: SocketAddr,
-        attempt: &mut Option<crate::upstreams::diagnostics::Attempt>,
+        attempt: &mut crate::upstreams::diagnostics::OptionalAttempt,
     ) -> Result<ClientStream> {
         use crate::upstreams::diagnostics::Stage;
-        client_stage(attempt, Stage::Connect);
+        attempt.stage(Stage::Connect);
         let stream = TcpStream::connect(address).await?;
-        client_stage(attempt, Stage::TlsHandshake);
+        attempt.stage(Stage::TlsHandshake);
         let stream = self
             .connector
             .connect(self.server_name.clone(), stream)
             .await?;
-        client_stage(attempt, Stage::Validate);
+        attempt.stage(Stage::Validate);
         ensure!(
             stream
                 .get_ref()
@@ -341,35 +337,26 @@ fn before_response(error: std::io::Error) -> anyhow::Error {
     }
 }
 
-fn client_stage(
-    attempt: &mut Option<crate::upstreams::diagnostics::Attempt>,
-    stage: crate::upstreams::diagnostics::Stage,
-) {
-    if let Some(attempt) = attempt {
-        attempt.stage(stage);
-    }
-}
-
 async fn transaction(
     stream: &mut ClientStream,
     query: &Message,
-    attempt: &mut Option<crate::upstreams::diagnostics::Attempt>,
+    attempt: &mut crate::upstreams::diagnostics::OptionalAttempt,
 ) -> Result<Message> {
     use crate::upstreams::diagnostics::Stage;
     let mut outbound = query.clone();
     outbound.metadata.id = rand::random();
-    client_stage(attempt, Stage::RequestWrite);
+    attempt.stage(Stage::RequestWrite);
     tcp::write_frame(stream, &protocol::encode_upstream(&outbound, true)?)
         .await
         .map_err(before_response)?;
     stream.flush().await.map_err(before_response)?;
-    client_stage(attempt, Stage::ResponseRead);
+    attempt.stage(Stage::ResponseRead);
     let high = stream.read_u8().await.map_err(before_response)?;
     let length = u16::from_be_bytes([high, stream.read_u8().await?]);
     let wire = tcp::read_frame_body(stream, length).await?;
-    client_stage(attempt, Stage::Decode);
+    attempt.stage(Stage::Decode);
     let mut response = protocol::decode(&wire)?;
-    client_stage(attempt, Stage::Validate);
+    attempt.stage(Stage::Validate);
     ensure!(
         protocol::matches_response(&outbound, &response),
         "unrelated DoT upstream response"
@@ -379,49 +366,24 @@ async fn transaction(
     Ok(response)
 }
 
-pub async fn serve(
-    listener: TcpListener,
-    tls: Arc<ServerConfig>,
-    mut ingress: Ingress,
-) -> Result<()> {
+pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, ingress: Ingress) -> Result<()> {
     let acceptor = TlsAcceptor::from(tls);
-    let mut tasks = JoinSet::new();
-    let mut accepting = crate::transport::accept::Acceptor::new(&listener);
-    let outcome = loop {
-        if *ingress.stop.borrow() {
-            break Ok(());
-        }
-        tokio::select! {
-            _ = ingress.stop.changed() => break Ok(()),
-            Some(result) = tasks.join_next(), if !tasks.is_empty() => ingress.settle("DoT", result),
-            accepted = accepting.accept() => {
-                let (stream, peer) = match accepted {
-                    Ok(value) => value,
-                    Err(error) => break Err(error.into()),
-                };
-                let Ok(permit) = ingress.connections.clone().try_acquire_owned() else {
-                    ingress.resolver.metrics().inc(Counter::ConnectionsRejected);
-                    continue;
-                };
-                let Some(source) = ingress.admit_connection(peer.ip()) else {
-                    ingress.resolver.metrics().inc(Counter::ConnectionsRejected);
-                    continue;
-                };
-                let acceptor = acceptor.clone();
-                let ingress = ingress.clone();
-                tasks.spawn(async move {
-                    let _permit = permit;
-                    let _source = source;
-                    let _ = connection(stream, peer, acceptor, ingress).await;
-                });
-            }
-        }
-    };
-    drop(listener);
     ingress
-        .drain(&mut tasks, crate::resolver::ForcedShutdown::DotDrain)
-        .await;
-    outcome
+        .serve_tcp(
+            listener,
+            "DoT",
+            Some(crate::resolver::ForcedShutdown::DotDrain),
+            Ingress::admit_tcp_connection,
+            |ing, stream, peer, permit| {
+                let acceptor = acceptor.clone();
+                let ing = ing.clone();
+                async move {
+                    let _permit = permit;
+                    let _ = connection(stream, peer, acceptor, ing).await;
+                }
+            },
+        )
+        .await
 }
 
 async fn connection(

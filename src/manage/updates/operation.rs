@@ -20,6 +20,15 @@ pub(in crate::manage) struct Apply {
     expected_version: String,
 }
 
+fn operation_mut<'a>(state: &'a mut state::AppState, id: &str) -> Result<&'a mut Operation> {
+    let op = state
+        .operation
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("operation_missing"))?;
+    ensure!(op.operation_id == id, "operation_changed");
+    Ok(op)
+}
+
 impl Coordinator {
     async fn change<R>(&self, change: impl FnOnce(&mut state::AppState) -> Result<R>) -> Result<R> {
         ensure!(self.unavailable.is_none(), "update_state_unavailable");
@@ -130,14 +139,7 @@ impl Coordinator {
         reason: Option<&str>,
     ) -> Result<()> {
         self.change(|s| {
-            let op = s
-                .operation
-                .as_mut()
-                .ok_or_else(|| anyhow::anyhow!("operation_missing"))?;
-            ensure!(
-                op.operation_id == operation.operation_id,
-                "operation_changed"
-            );
+            let op = operation_mut(s, &operation.operation_id)?;
             op.phase = phase.into();
             op.reason = reason.map(str::to_owned);
             Ok(())
@@ -254,11 +256,9 @@ async fn run_loop(
                     root.pending_launch.is_none()
                         && root.capability.reason.as_deref() != Some("installation_pending")
                         && !super::manual_recovery(root)
-                        && root.active_operation.as_ref().is_some_and(|active| {
-                            active.operation_id == op.operation_id
-                                && active.phase_nonce == op.phase_nonce
-                                && active.phase.precommit()
-                        })
+                        && op
+                            .active_in(root)
+                            .is_some_and(|active| active.phase.precommit())
                 })
             {
                 launched = Some(op.operation_id.clone());
@@ -293,10 +293,11 @@ async fn reconcile(coordinator: &Coordinator, root: Option<&ipc::PublicStatus>) 
     if coordinator.unavailable.is_some() || super::manual_recovery(root) {
         return Ok(());
     }
-    let op = coordinator.state.lock().unwrap().operation.clone();
-    if op.as_ref().is_none_or(|op| op.finished)
-        && coordinator.state.lock().unwrap().commit_intent.is_none()
-    {
+    let (op, has_intent) = {
+        let state = coordinator.state.lock().unwrap();
+        (state.operation.clone(), state.commit_intent.is_some())
+    };
+    if op.as_ref().is_none_or(|op| op.finished) && !has_intent {
         if root.pending_launch.is_none()
             && root.active_operation.is_none()
             && (root.capability.available
@@ -318,19 +319,13 @@ async fn reconcile(coordinator: &Coordinator, root: Option<&ipc::PublicStatus>) 
         && root.pending_launch.is_none()
         && root.capability.reason.as_deref() != Some("installation_pending")
         && coordinator.identity.as_ref() == Some(&root.installed)
-        && coordinator.state.lock().unwrap().commit_intent.is_none()
-        && root
-            .terminal_for(&op.operation_id, &op.phase_nonce)
-            .is_none()
+        && !has_intent
+        && op.terminal_in(root).is_none()
     {
         coordinator
             .change(|state| {
                 ensure!(state.commit_intent.is_none(), "update_in_progress");
-                let current = state
-                    .operation
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("operation_missing"))?;
-                ensure!(current.operation_id == op.operation_id, "operation_changed");
+                let current = operation_mut(state, &op.operation_id)?;
                 current.finished = true;
                 current.phase = "failed".into();
                 current.reason = Some("interrupted".into());
@@ -340,7 +335,7 @@ async fn reconcile(coordinator: &Coordinator, root: Option<&ipc::PublicStatus>) 
         coordinator.frozen.store(false, Ordering::Release);
         return Ok(());
     }
-    let Some(terminal) = root.terminal_for(&op.operation_id, &op.phase_nonce) else {
+    let Some(terminal) = op.terminal_in(root) else {
         return Ok(());
     };
     if terminal.phase == ipc::Phase::ManualRequired
@@ -502,18 +497,13 @@ async fn stage_and_commit(
         }
         let root = coordinator.root.lock().unwrap().clone();
         if let Some(root) = root {
-            if let Some(status) = root
-                .active_operation
-                .as_ref()
-                .filter(|s| s.operation_id == op.operation_id && s.phase_nonce == op.phase_nonce)
-                && status.phase == ipc::Phase::Staged
+            if op
+                .active_in(&root)
+                .is_some_and(|s| s.phase == ipc::Phase::Staged)
             {
                 break;
             }
-            if root
-                .terminal_for(&op.operation_id, &op.phase_nonce)
-                .is_some()
-            {
+            if op.terminal_in(&root).is_some() {
                 return Ok(());
             }
         }
@@ -535,7 +525,9 @@ async fn stage_and_commit(
     let checked = tokio::select! {
         biased;
         _ = stop.changed() => return Err("interrupted"),
-        result = candidate_check(coordinator, shared.address, op) =>
+        result = async {
+            run_preflight(coordinator, shared.address, ipc::candidate_path(&op.operation_id)?).await
+        } =>
             result.map_err(|_| preflight_failed("the candidate's check did not complete"))?,
     };
     let mut differences = baseline.differences(&checked.check);
@@ -568,11 +560,9 @@ async fn stage_and_commit(
         .map_err(|_| "helper_unavailable")?
         .map_err(|_| "helper_unavailable")?;
     if root.installed != *identity
-        || !root.active_operation.is_some_and(|s| {
-            s.operation_id == op.operation_id
-                && s.phase_nonce == op.phase_nonce
-                && s.phase == ipc::Phase::Staged
-        })
+        || !op
+            .active_in(&root)
+            .is_some_and(|s| s.phase == ipc::Phase::Staged)
     {
         return Err("verification_failed");
     }
@@ -590,16 +580,10 @@ async fn stage_and_commit(
     }
     coordinator
         .change(|s| {
-            let current = s
-                .operation
-                .as_mut()
-                .ok_or_else(|| anyhow::anyhow!("operation_missing"))?;
-            ensure!(
-                current.operation_id == op.operation_id && !current.finished,
-                "operation_changed"
-            );
-            s.commit_intent = Some(op.operation_id.clone());
+            let current = operation_mut(s, &op.operation_id)?;
+            ensure!(!current.finished, "operation_changed");
             current.phase = "committing".into();
+            s.commit_intent = Some(op.operation_id.clone());
             Ok(())
         })
         .await
@@ -627,19 +611,9 @@ async fn read_material(
     coordinator: &Coordinator,
     address: std::net::SocketAddr,
 ) -> Result<check::CheckReport> {
-    #[cfg(target_os = "linux")]
-    let executable = std::path::PathBuf::from("/proc/self/exe");
-    #[cfg(not(target_os = "linux"))]
-    let executable = std::env::current_exe()?;
-    Ok(run_preflight(coordinator, address, executable).await?.check)
-}
-
-async fn candidate_check(
-    coordinator: &Coordinator,
-    address: std::net::SocketAddr,
-    op: &Operation,
-) -> Result<ipc::ManagedCheckOutput> {
-    run_preflight(coordinator, address, ipc::candidate_path(&op.operation_id)?).await
+    Ok(run_preflight(coordinator, address, state::current_exe()?)
+        .await?
+        .check)
 }
 
 async fn run_preflight(

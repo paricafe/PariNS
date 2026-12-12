@@ -521,40 +521,34 @@ impl Policy {
         self.data.index.index_rules
     }
     pub fn explain(&self, name: &Name) -> Explanation {
-        match self.data.index.lookup(name) {
-            None => Explanation {
+        let Some(found) = self
+            .data
+            .index
+            .lookup_ranked(name, self.data.responses.local_slots)
+        else {
+            return Explanation {
                 decision: Decision::Unmatched,
                 witness: None,
+            };
+        };
+        Explanation {
+            decision: if (found.group as u8) < 2 {
+                Decision::Allowed
+            } else {
+                Decision::Blocked
             },
-            Some(found) => {
-                let found = if (found.group as u8) >= 2 {
-                    self.data
-                        .index
-                        .block_match(name, self.data.responses.local_slots)
-                        .expect("blocked lookup has a matching block rule")
+            witness: Some(Witness {
+                source_id: {
+                    let id = &self.data.source_ids[usize::from(found.source_slot)];
+                    (!id.is_empty()).then(|| id.clone())
+                },
+                rule: self.data.index.rule(name, found),
+                scope: if (found.group as u8).is_multiple_of(2) {
+                    Scope::Suffix
                 } else {
-                    found
-                };
-                Explanation {
-                    decision: if (found.group as u8) < 2 {
-                        Decision::Allowed
-                    } else {
-                        Decision::Blocked
-                    },
-                    witness: Some(Witness {
-                        source_id: {
-                            let id = &self.data.source_ids[usize::from(found.source_slot)];
-                            (!id.is_empty()).then(|| id.clone())
-                        },
-                        rule: self.data.index.rule(name, found),
-                        scope: if (found.group as u8).is_multiple_of(2) {
-                            Scope::Suffix
-                        } else {
-                            Scope::Exact
-                        },
-                    }),
-                }
-            }
+                    Scope::Exact
+                },
+            }),
         }
     }
     pub fn load(path: &Path) -> Result<Self> {

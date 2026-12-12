@@ -75,47 +75,57 @@ pub fn request_bytes(
     Ok(bytes)
 }
 
+pub(crate) fn request_from_head(
+    method: &http::Method,
+    uri: &http::Uri,
+    headers: &http::HeaderMap,
+    body: &[u8],
+) -> Result<Vec<u8>, u16> {
+    let path = uri.path_and_query().map_or("", |path| path.as_str());
+    let content_type = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    request_bytes(method.as_str(), path, content_type, body)
+}
+
+pub(crate) fn response_head(status: u16, h3_port: Option<u16>) -> http::Result<Response<()>> {
+    let mut builder = Response::builder()
+        .status(status)
+        .header("cache-control", "no-store")
+        .header("alt-svc", alt_svc(h3_port));
+    if status == 200 {
+        builder = builder.header("content-type", "application/dns-message");
+    }
+    if status == 405 {
+        builder = builder.header("allow", "GET, POST");
+    }
+    builder.body(())
+}
+
 pub async fn serve(
     listener: TcpListener,
     tls: Arc<rustls::ServerConfig>,
     ingress: Ingress,
     h3_port: Option<H3Port>,
 ) -> anyhow::Result<()> {
-    let mut stop = ingress.stop.clone();
-    let mut connections = JoinSet::new();
     let acceptor = TlsAcceptor::from(tls);
-    let mut accepting = crate::transport::accept::Acceptor::new(&listener);
-    let outcome = loop {
-        if *stop.borrow() {
-            break Ok(());
-        }
-        tokio::select! {
-            _ = stop.changed() => break Ok(()),
-            Some(result) = connections.join_next(), if !connections.is_empty() => ingress.settle("DoH", result),
-            accepted = accepting.accept() => {
-                let (socket, peer) = match accepted {
-                    Ok(accepted) => accepted,
-                    Err(error) => break Err(error.into()),
-                };
-                let Ok(permit) = ingress.connections.clone().try_acquire_owned() else {
-                    ingress.resolver.metrics().inc(Counter::ConnectionsRejected);
-                    continue
-                };
-                let Some(source) = ingress.admit_connection(peer.ip()) else {
-                    ingress.resolver.metrics().inc(Counter::ConnectionsRejected);
-                    continue;
-                };
+    ingress
+        .serve_tcp(
+            listener,
+            "DoH",
+            Some(ForcedShutdown::DohDrain),
+            Ingress::admit_tcp_connection,
+            |ing, socket, peer, permit| {
                 let acceptor = acceptor.clone();
-                let ingress = ingress.clone();
+                let ing = ing.clone();
                 let h3_port = h3_port.clone();
-                connections.spawn(async move {
+                async move {
                     let _permit = permit;
-                    let _source = source;
-                    let mut stop = ingress.stop.clone();
-                    let metrics = ingress.resolver.metrics();
+                    let mut stop = ing.stop.clone();
+                    let metrics = ing.resolver.metrics();
                     let tls = tokio::select! {
                         _ = stop.changed() => return,
-                        result = timeout(ingress.io_timeout, acceptor.accept(socket)) => match result {
+                        result = timeout(ing.io_timeout, acceptor.accept(socket)) => match result {
                             Ok(Ok(tls)) => tls,
                             Ok(Err(error)) => return metrics.record(handshake_failure(&error)),
                             Err(_) => return metrics.record(Diagnostic::DohHandshakeTimeouts),
@@ -124,16 +134,11 @@ pub async fn serve(
                     if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
                         return metrics.record(Diagnostic::DohAlpnMismatches);
                     }
-                    let _ = connection(tls, peer.ip(), ingress, h3_port).await;
-                });
-            }
-        }
-    };
-    drop(listener);
-    ingress
-        .drain(&mut connections, ForcedShutdown::DohDrain)
-        .await;
-    outcome
+                    let _ = connection(tls, peer.ip(), ing, h3_port).await;
+                }
+            },
+        )
+        .await
 }
 
 fn handshake_failure(error: &std::io::Error) -> Diagnostic {
@@ -247,13 +252,8 @@ async fn request_task(
             return Ok(());
         }
     };
-    let path = parts.uri.path_and_query().map_or("", |path| path.as_str());
-    let content_type = parts
-        .headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok());
     let parsed = status.map_or_else(
-        || request_bytes(parts.method.as_str(), path, content_type, &body),
+        || request_from_head(&parts.method, &parts.uri, &parts.headers, &body),
         Err,
     );
     let (status, bytes, delivery) = match parsed {
@@ -298,17 +298,8 @@ async fn send(
     bytes: Vec<u8>,
     h3_port: Option<H3Port>,
 ) -> anyhow::Result<()> {
-    let mut builder = Response::builder()
-        .status(status)
-        .header("cache-control", "no-store")
-        .header("alt-svc", alt_svc(h3_port.and_then(|port| port())));
-    if status == 200 {
-        builder = builder.header("content-type", "application/dns-message");
-    }
-    if status == 405 {
-        builder = builder.header("allow", "GET, POST");
-    }
-    let mut stream = respond.send_response(builder.body(())?, bytes.is_empty())?;
+    let head = response_head(status, h3_port.and_then(|port| port()))?;
+    let mut stream = respond.send_response(head, bytes.is_empty())?;
     let mut bytes = Bytes::from(bytes);
     while !bytes.is_empty() {
         stream.reserve_capacity(bytes.len());

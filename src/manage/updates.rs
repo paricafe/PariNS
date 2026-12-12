@@ -251,12 +251,12 @@ impl Coordinator {
                 "notes":candidate.notes,"manual_reason":candidate.manual_reason,
                 "plan_id":plan.map(|p| &p.plan_id),"expires_at_ms":plan.map(|p|p.expires_at_ms)})
         });
-        let terminal = state.operation.as_ref().and_then(|op| {
-            root.as_ref()?
-                .terminal_for(&op.operation_id, &op.phase_nonce)
-        });
+        let terminal = state
+            .operation
+            .as_ref()
+            .and_then(|op| op.terminal_in(root.as_ref()?));
         let active = state.operation.as_ref().filter(|o| !o.finished && terminal.is_none()).map(|op| {
-            root.as_ref().and_then(|r|r.active_operation.as_ref()).filter(|o|o.operation_id==op.operation_id && o.phase_nonce==op.phase_nonce)
+            root.as_ref().and_then(|r| op.active_in(r))
                 .map(|o| {
                     let mut view=serde_json::to_value(o).expect("operation status");
                     if o.phase == ipc::Phase::Staged && matches!(op.phase.as_str(), "preflight" | "committing" | "aborting") {
@@ -398,45 +398,48 @@ impl Coordinator {
             return;
         }
         let mut next = self.state.lock().unwrap().clone();
-        {
-            let s = &mut next;
-            match result {
-                Ok((candidate, etag)) => {
-                    s.candidate = candidate;
-                    s.check.etag = etag;
-                    s.check.validated = true;
-                    s.check.checked_version = Some(BuildInfo::current().version);
-                    s.check.error = None;
-                    s.check.failures = 0;
-                    s.check.last_success_at_ms = Some(unix_ms());
-                    s.check.next_check_at_ms = unix_ms().saturating_add(jitter(
-                        u64::from(settings.check_interval_hours) * 3_600_000,
-                    ));
-                    if !s.operation.as_ref().is_some_and(|o| !o.finished) {
-                        s.plan = if supported
-                            && s.candidate
-                                .as_ref()
-                                .is_some_and(|c| c.manual_reason.is_none())
-                        {
-                            current_sha.map(|current_sha| Plan {
-                                plan_id: id(),
-                                expires_at_ms: unix_ms() + 1_800_000,
-                                config_revision: revision,
-                                current_sha256: current_sha,
-                            })
-                        } else {
-                            None
-                        };
-                    }
-                }
-                Err(error) => {
-                    failed_check(s, &error);
+        match result {
+            Ok((candidate, etag)) => {
+                next.candidate = candidate;
+                next.check.etag = etag;
+                next.check.validated = true;
+                next.check.checked_version = Some(BuildInfo::current().version);
+                next.check.error = None;
+                next.check.failures = 0;
+                next.check.last_success_at_ms = Some(unix_ms());
+                next.check.next_check_at_ms = unix_ms()
+                    .saturating_add(jitter(u64::from(settings.check_interval_hours) * 3_600_000));
+                if !next.operation.as_ref().is_some_and(|o| !o.finished) {
+                    next.plan = if supported
+                        && next
+                            .candidate
+                            .as_ref()
+                            .is_some_and(|c| c.manual_reason.is_none())
+                    {
+                        current_sha.map(|current_sha| Plan {
+                            plan_id: id(),
+                            expires_at_ms: unix_ms() + 1_800_000,
+                            config_revision: revision,
+                            current_sha256: current_sha,
+                        })
+                    } else {
+                        None
+                    };
                 }
             }
+            Err(error) => failed_check(&mut next, &error),
         }
         if self.save_locked(next).await.is_err() {
             self.persistence_failed_locked();
         }
+    }
+
+    fn helper_protocol(&self) -> u32 {
+        self.root
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |r| r.capability.helper_protocol)
     }
 
     async fn fetch_candidate(
@@ -448,14 +451,8 @@ impl Coordinator {
         let modified = self.reader.latest(etag).await?;
         let Latest::Modified { release, etag } = modified else {
             return if etag.is_some() {
-                let helper = self
-                    .root
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map_or(0, |r| r.capability.helper_protocol);
                 Ok((
-                    revalidate_cached_candidate(old.candidate, &current, helper)?,
+                    revalidate_cached_candidate(old.candidate, &current, self.helper_protocol())?,
                     etag.map(str::to_owned),
                 ))
             } else {
@@ -487,13 +484,10 @@ impl Coordinator {
         }
         let document = self.reader.manifest(&release.tag_name).await?;
         document.validate_release(&release)?;
-        let helper = self
-            .root
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map_or(0, |r| r.capability.helper_protocol);
-        if let Err(error) = document.manifest.check_compatible(&current, helper) {
+        if let Err(error) = document
+            .manifest
+            .check_compatible(&current, self.helper_protocol())
+        {
             candidate.manual_reason = Some(error.to_string());
         }
         if let Ok(artifact) = document.manifest.artifact_for(&current.target) {

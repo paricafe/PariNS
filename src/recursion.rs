@@ -452,12 +452,12 @@ impl FailKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Validation {
     Secure,
     Insecure,
-    Bogus,
     Indeterminate,
+    Bogus,
 }
 
 struct Outcome {
@@ -477,17 +477,13 @@ fn respond(query: &Message, result: Result<Message, RecursorError>, scope: EcsSc
         Err(error) => match classify(error) {
             Failure::Negative(negative) => (negative.code, Vec::new(), negative.authorities),
             Failure::Bogus => return bogus(query, scope),
-            Failure::Other(_, kind @ (FailKind::Referral | FailKind::Budget)) => {
-                return Outcome {
-                    response: Ok(protocol::error_response(query, ResponseCode::ServFail)),
-                    kind: Kind::Failed(kind),
-                    proof: None,
-                    scope: None,
-                };
-            }
             Failure::Other(error, kind) => {
                 return Outcome {
-                    response: Err(error),
+                    response: if matches!(kind, FailKind::Referral | FailKind::Budget) {
+                        Ok(protocol::error_response(query, ResponseCode::ServFail))
+                    } else {
+                        Err(error)
+                    },
                     kind: Kind::Failed(kind),
                     proof: None,
                     scope: None,
@@ -499,8 +495,8 @@ fn respond(query: &Message, result: Result<Message, RecursorError>, scope: EcsSc
         && answers
             .iter()
             .any(|record| record.record_type() == query.queries[0].query_type());
+    let dnssec_ok = query.edns.as_ref().is_some_and(|e| e.flags().dnssec_ok);
     let (authorities, proof) = if answered {
-        let dnssec_ok = query.edns.as_ref().is_some_and(|e| e.flags().dnssec_ok);
         let denials = authorities
             .into_iter()
             .filter(|record| {
@@ -529,12 +525,7 @@ fn respond(query: &Message, result: Result<Message, RecursorError>, scope: EcsSc
     response.authorities = authorities;
     response.metadata.authentic_data =
         !query.checking_disabled && proof == Some(Validation::Secure);
-    let mut response = response.maybe_strip_dnssec_records(
-        query
-            .edns
-            .as_ref()
-            .is_some_and(|edns| edns.flags().dnssec_ok),
-    );
+    let mut response = response.maybe_strip_dnssec_records(dnssec_ok);
     echo_scope(query, &mut response, scope);
     Outcome {
         response: Ok(response),
@@ -565,12 +556,7 @@ fn validation<'a>(records: impl Iterator<Item = &'a Record>) -> Option<Validatio
             Proof::Bogus => Validation::Bogus,
             _ => Validation::Indeterminate,
         })
-        .max_by_key(|proof| match proof {
-            Validation::Secure => 0,
-            Validation::Insecure => 1,
-            Validation::Indeterminate => 2,
-            Validation::Bogus => 3,
-        })
+        .max()
 }
 
 fn echo_scope(query: &Message, response: &mut Message, scope: EcsScope) {

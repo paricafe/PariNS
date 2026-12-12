@@ -239,7 +239,10 @@ async fn doq_request(
         "invalid DoQ length"
     );
     ensure!(frame[2..4] == [0, 0], "DoQ ID must be zero");
-    ensure_no_keepalive(&frame[2..])?;
+    ensure!(
+        !crate::protocol::has_tcp_keepalive(&frame[2..]),
+        "TCP Keepalive is forbidden on DoQ"
+    );
     guard.event(Event::StreamFullFrame);
     let (response, delivery) = tokio::select! {
         response = ingress.handle_for_delivery(&frame[2..], peer, "doq") => response,
@@ -288,14 +291,6 @@ async fn doq_request(
         let _ = send.reset(VarInt::from_u32(2));
         guard.finish(Event::StreamNoResponse);
     }
-    Ok(())
-}
-
-fn ensure_no_keepalive(bytes: &[u8]) -> Result<()> {
-    ensure!(
-        !crate::protocol::has_tcp_keepalive(bytes),
-        "TCP Keepalive is forbidden on DoQ"
-    );
     Ok(())
 }
 
@@ -415,15 +410,7 @@ async fn h3_request(
         }
     };
     let parsed = body.ok_or(413u16).and_then(|body| {
-        crate::doh::request_bytes(
-            request.method().as_str(),
-            request.uri().path_and_query().map_or("/", |p| p.as_str()),
-            request
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok()),
-            &body,
-        )
+        crate::doh::request_from_head(request.method(), request.uri(), request.headers(), &body)
     });
     let (status, response, delivery) = match parsed {
         Ok(query) => match tokio::select! {
@@ -435,18 +422,9 @@ async fn h3_request(
         },
         Err(status) => (status, Vec::new(), None),
     };
-    let mut headers = http::Response::builder()
-        .status(status)
-        .header("cache-control", "no-store")
-        .header("alt-svc", crate::doh::alt_svc(Some(local_port)));
-    if status == 200 {
-        headers = headers.header("content-type", "application/dns-message");
-    }
-    if status == 405 {
-        headers = headers.header("allow", "GET, POST");
-    }
+    let head = crate::doh::response_head(status, Some(local_port))?;
     timeout(ingress.io_timeout, async {
-        stream.send_response(headers.body(())?).await?;
+        stream.send_response(head).await?;
         if !response.is_empty() {
             stream.send_data(Bytes::from(response)).await?;
         }

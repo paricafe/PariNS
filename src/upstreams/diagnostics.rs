@@ -43,6 +43,19 @@ pub enum Reason {
     Shutdown,
     Internal,
 }
+impl Reason {
+    pub(crate) const NAMES: &[&str] = &[
+        "deadline",
+        "connect_io",
+        "tls",
+        "http_status",
+        "protocol_invalid",
+        "peer_closed",
+        "caller_cancelled",
+        "shutdown",
+        "internal",
+    ];
+}
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -50,6 +63,9 @@ pub enum Outcome {
     Failed,
     Cancelled,
     Skipped,
+}
+impl Outcome {
+    pub(crate) const NAMES: &[&str] = &["succeeded", "failed", "cancelled", "skipped"];
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -409,6 +425,29 @@ impl Drop for Attempt {
             self.terminal(Outcome::Failed, Some(Reason::Deadline));
         } else {
             self.terminal(Outcome::Cancelled, Some(Reason::CallerCancelled));
+        }
+    }
+}
+
+#[repr(transparent)]
+pub(crate) struct OptionalAttempt(Option<Attempt>);
+impl OptionalAttempt {
+    pub(crate) fn start(scope: Option<&AttemptScope>, protocol: ActualProtocol) -> Self {
+        Self(scope.map(|scope| scope.start(Some(protocol))))
+    }
+    pub(crate) fn stage(&mut self, stage: Stage) {
+        if let Some(attempt) = &mut self.0 {
+            attempt.stage(stage);
+        }
+    }
+    pub(crate) fn connection(&mut self, connection: ConnectionUse) {
+        if let Some(attempt) = &mut self.0 {
+            attempt.connection(connection);
+        }
+    }
+    pub(crate) fn finish<T>(&mut self, result: &anyhow::Result<T>) {
+        if let Some(attempt) = &mut self.0 {
+            attempt.finish(result);
         }
     }
 }

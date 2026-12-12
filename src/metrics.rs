@@ -11,111 +11,69 @@ use serde::{Deserialize, Serialize};
 const BOUNDS: [u64; 8] = [
     1_000, 5_000, 10_000, 50_000, 100_000, 500_000, 1_000_000, 5_000_000,
 ];
-const NAMES: [&str; 50] = [
-    "requests",
-    "completed",
-    "cancelled",
-    "cache_hits",
-    "cache_misses",
-    "query_blocked",
-    "response_blocked",
-    "upstream_operations",
-    "upstream_failures",
-    "upstream_timeouts",
-    "ecs_retries",
-    "flight_leaders",
-    "flight_joined",
-    "flight_rejected",
-    "flight_bypassed",
-    "udp_received",
-    "tcp_received",
-    "udp_dropped",
-    "tcp_rejected",
-    "connections_rejected",
-    "responses_noerror",
-    "responses_servfail",
-    "responses_refused",
-    "responses_nxdomain",
-    "responses_other",
-    "dropped",
-    "encrypted_received",
-    "encrypted_rejected",
-    "source_queries_rejected",
-    "source_connections_rejected",
-    "source_table_full",
-    "cache_lookup_fresh",
-    "cache_lookup_stale",
-    "cache_lookup_miss",
-    "cache_lookup_bypass",
-    "cache_lookup_disabled",
-    "cache_store_admitted",
-    "cache_store_replaced",
-    "cache_store_skipped",
-    "cache_store_superseded_only",
-    "cache_reason_unsupported_query",
-    "cache_reason_unsupported_edns",
-    "cache_reason_ecs_unusable",
-    "cache_reason_ttl_zero",
-    "cache_reason_negative_without_soa",
-    "cache_reason_uncacheable_response",
-    "cache_reason_policy_disabled",
-    "cache_reason_capacity",
-    "cache_reason_variant_limit",
-    "cache_reason_epoch_changed",
-];
+macro_rules! named_enum {
+    ($(#[$meta:meta])* $vis:vis enum $name:ident { $($variant:ident => $label:expr),* $(,)? }) => {
+        $(#[$meta])*
+        $vis enum $name { $($variant),* }
+        const NAMES: &[&str] = &[$($label),*];
+    };
+}
+pub(crate) use named_enum;
 
-#[derive(Clone, Copy, Debug)]
-pub enum Counter {
-    Requests,
-    Completed,
-    Cancelled,
-    CacheHits,
-    CacheMisses,
-    QueryBlocked,
-    ResponseBlocked,
-    UpstreamOperations,
-    UpstreamFailures,
-    UpstreamTimeouts,
-    EcsRetries,
-    FlightLeaders,
-    FlightJoined,
-    FlightRejected,
-    FlightBypassed,
-    UdpReceived,
-    TcpReceived,
-    UdpDropped,
-    TcpRejected,
-    ConnectionsRejected,
-    ResponsesNoerror,
-    ResponsesServfail,
-    ResponsesRefused,
-    ResponsesNxdomain,
-    ResponsesOther,
-    Dropped,
-    EncryptedReceived,
-    EncryptedRejected,
-    SourceQueriesRejected,
-    SourceConnectionsRejected,
-    SourceTableFull,
-    CacheLookupFresh,
-    CacheLookupStale,
-    CacheLookupMiss,
-    CacheLookupBypass,
-    CacheLookupDisabled,
-    CacheStoreAdmitted,
-    CacheStoreReplaced,
-    CacheStoreSkipped,
-    CacheStoreSupersededOnly,
-    CacheReasonUnsupportedQuery,
-    CacheReasonUnsupportedEdns,
-    CacheReasonEcsUnusable,
-    CacheReasonTtlZero,
-    CacheReasonNegativeWithoutSoa,
-    CacheReasonUncacheableResponse,
-    CacheReasonPolicyDisabled,
-    CacheReasonCapacity,
-    CacheReasonVariantLimit,
-    CacheReasonEpochChanged,
+named_enum! {
+    #[derive(Clone, Copy, Debug)]
+    pub enum Counter {
+        Requests => "requests",
+        Completed => "completed",
+        Cancelled => "cancelled",
+        CacheHits => "cache_hits",
+        CacheMisses => "cache_misses",
+        QueryBlocked => "query_blocked",
+        ResponseBlocked => "response_blocked",
+        UpstreamOperations => "upstream_operations",
+        UpstreamFailures => "upstream_failures",
+        UpstreamTimeouts => "upstream_timeouts",
+        EcsRetries => "ecs_retries",
+        FlightLeaders => "flight_leaders",
+        FlightJoined => "flight_joined",
+        FlightRejected => "flight_rejected",
+        FlightBypassed => "flight_bypassed",
+        UdpReceived => "udp_received",
+        TcpReceived => "tcp_received",
+        UdpDropped => "udp_dropped",
+        TcpRejected => "tcp_rejected",
+        ConnectionsRejected => "connections_rejected",
+        ResponsesNoerror => "responses_noerror",
+        ResponsesServfail => "responses_servfail",
+        ResponsesRefused => "responses_refused",
+        ResponsesNxdomain => "responses_nxdomain",
+        ResponsesOther => "responses_other",
+        Dropped => "dropped",
+        EncryptedReceived => "encrypted_received",
+        EncryptedRejected => "encrypted_rejected",
+        SourceQueriesRejected => "source_queries_rejected",
+        SourceConnectionsRejected => "source_connections_rejected",
+        SourceTableFull => "source_table_full",
+        CacheLookupFresh => "cache_lookup_fresh",
+        CacheLookupStale => "cache_lookup_stale",
+        CacheLookupMiss => "cache_lookup_miss",
+        CacheLookupBypass => "cache_lookup_bypass",
+        CacheLookupDisabled => "cache_lookup_disabled",
+        CacheStoreAdmitted => "cache_store_admitted",
+        CacheStoreReplaced => "cache_store_replaced",
+        CacheStoreSkipped => "cache_store_skipped",
+        CacheStoreSupersededOnly => "cache_store_superseded_only",
+        CacheReasonUnsupportedQuery => "cache_reason_unsupported_query",
+        CacheReasonUnsupportedEdns => "cache_reason_unsupported_edns",
+        CacheReasonEcsUnusable => "cache_reason_ecs_unusable",
+        CacheReasonTtlZero => "cache_reason_ttl_zero",
+        CacheReasonNegativeWithoutSoa => "cache_reason_negative_without_soa",
+        CacheReasonUncacheableResponse => "cache_reason_uncacheable_response",
+        CacheReasonPolicyDisabled => "cache_reason_policy_disabled",
+        CacheReasonCapacity => "cache_reason_capacity",
+        CacheReasonVariantLimit => "cache_reason_variant_limit",
+        CacheReasonEpochChanged => "cache_reason_epoch_changed",
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -180,8 +138,8 @@ impl Histogram {
 
 pub struct Metrics {
     pub quic: crate::quic::diagnostics::Counters,
-    upstream_attempts: [AtomicU64; 4],
-    upstream_reasons: [AtomicU64; 9],
+    upstream_attempts: [AtomicU64; crate::upstreams::diagnostics::Outcome::NAMES.len()],
+    upstream_reasons: [AtomicU64; crate::upstreams::diagnostics::Reason::NAMES.len()],
     counters: [AtomicU64; NAMES.len()],
     diagnostics: [AtomicU64; DIAGNOSTICS.len()],
     inflight: [AtomicU64; 2],
@@ -204,54 +162,29 @@ impl Default for Metrics {
 
 impl Metrics {
     pub fn record_upstream_attempt(&self, attempt: &crate::upstreams::diagnostics::AttemptRecord) {
-        use crate::upstreams::diagnostics::{Outcome, Reason};
-        let outcome = match attempt.outcome {
-            Outcome::Succeeded => 0,
-            Outcome::Failed => 1,
-            Outcome::Cancelled => 2,
-            Outcome::Skipped => 3,
-        };
-        self.upstream_attempts[outcome].fetch_add(1, Relaxed);
+        self.upstream_attempts[attempt.outcome as usize].fetch_add(1, Relaxed);
         if let Some(reason) = attempt.reason {
-            let index = match reason {
-                Reason::Deadline => 0,
-                Reason::ConnectIo => 1,
-                Reason::Tls => 2,
-                Reason::HttpStatus => 3,
-                Reason::ProtocolInvalid => 4,
-                Reason::PeerClosed => 5,
-                Reason::CallerCancelled => 6,
-                Reason::Shutdown => 7,
-                Reason::Internal => 8,
-            };
-            self.upstream_reasons[index].fetch_add(1, Relaxed);
+            self.upstream_reasons[reason as usize].fetch_add(1, Relaxed);
         }
     }
     fn upstream_counters(&self) -> impl Iterator<Item = (String, u64)> + '_ {
-        ["succeeded", "failed", "cancelled", "skipped"]
-            .into_iter()
+        use crate::upstreams::diagnostics::{Outcome, Reason};
+        Outcome::NAMES
+            .iter()
+            .copied()
             .zip(&self.upstream_attempts)
             .map(|(name, value)| (format!("upstream_attempt_{name}"), value.load(Relaxed)))
             .chain(
-                [
-                    "deadline",
-                    "connect_io",
-                    "tls",
-                    "http_status",
-                    "protocol_invalid",
-                    "peer_closed",
-                    "caller_cancelled",
-                    "shutdown",
-                    "internal",
-                ]
-                .into_iter()
-                .zip(&self.upstream_reasons)
-                .map(|(name, value)| {
-                    (
-                        format!("upstream_attempt_reason_{name}"),
-                        value.load(Relaxed),
-                    )
-                }),
+                Reason::NAMES
+                    .iter()
+                    .copied()
+                    .zip(&self.upstream_reasons)
+                    .map(|(name, value)| {
+                        (
+                            format!("upstream_attempt_reason_{name}"),
+                            value.load(Relaxed),
+                        )
+                    }),
             )
     }
     pub fn record_cache_lookup(&self, decision: crate::cache::LookupDecision) {
@@ -326,7 +259,8 @@ impl Metrics {
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             counters: NAMES
-                .into_iter()
+                .iter()
+                .copied()
                 .map(str::to_owned)
                 .zip(self.counters.iter().map(|v| v.load(Relaxed)))
                 .chain(self.quic.counters())

@@ -75,10 +75,7 @@ impl ManagedCheckOutput {
 }
 
 pub fn valid_id(value: &str) -> bool {
-    value.len() == 32
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    super::contract::valid_hex(value, 32)
 }
 
 pub fn candidate_path(operation_id: &str) -> anyhow::Result<std::path::PathBuf> {

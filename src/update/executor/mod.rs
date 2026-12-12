@@ -51,37 +51,29 @@ fn failure_code(error: &anyhow::Error) -> &'static str {
     "verification_failed"
 }
 
+fn random_id() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
 pub async fn run_cli() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    ensure!(
-        (args.len() == 1
-            && matches!(
-                args[0].as_str(),
-                "run"
-                    | "recover"
-                    | "boot-recover"
-                    | "register"
-                    | "install-check"
-                    | "install-restore"
-                    | "rebuild-status"
-            ))
-            || (args.len() == 2
-                && matches!(
-                    args[0].as_str(),
-                    "install-verify" | "install-wait" | "install-rollback-check"
-                )
-                && valid_id(&args[1])),
-        "invalid fixed updater operation"
-    );
+    let handed_off = match args.as_slice() {
+        [cmd]
+            if matches!(
+                cmd.as_str(),
+                "register" | "install-check" | "install-restore" | "rebuild-status"
+            ) =>
+        {
+            true
+        }
+        [cmd] if matches!(cmd.as_str(), "run" | "recover" | "boot-recover") => false,
+        [cmd, id] if cmd == "install-rollback-check" && valid_id(id) => true,
+        [cmd, id] if matches!(cmd.as_str(), "install-verify" | "install-wait") && valid_id(id) => {
+            false
+        }
+        _ => bail!("invalid fixed updater operation"),
+    };
     ensure!(cfg!(target_os = "linux"), "updater requires Linux systemd");
-    let handed_off = matches!(
-        args[0].as_str(),
-        "register"
-            | "install-check"
-            | "install-restore"
-            | "install-rollback-check"
-            | "rebuild-status"
-    );
     let mut executor = Executor::open(handed_off)?;
     match args[0].as_str() {
         "register" => executor.register().await,
@@ -188,6 +180,33 @@ impl Executor {
         journal.finish(phase, reason);
         self.persist(journal)
     }
+    fn prepare_installation(
+        &self,
+        expected_build: &BuildInfo,
+        identity: InstalledIdentity,
+        skip_cache_restore: bool,
+    ) -> Result<Installation> {
+        let preflight: Option<ManagedCheckOutput> =
+            serde_json::from_slice(&self.private.read("install-preflight.json", 8192, true)?)?;
+        if let Some(report) = &preflight {
+            report.validate_build(expected_build)?;
+        }
+        let config_revision = preflight.map(|report| report.check.config_revision);
+        let nonce = random_id();
+        Ok(Installation {
+            nonce: nonce.clone(),
+            config_revision,
+            launch: PendingLaunch {
+                operation_id: nonce.clone(),
+                phase_nonce: nonce,
+                launch_nonce: random_id(),
+                identity,
+                skip_cache_restore,
+                phase: Phase::AwaitingReadiness,
+                initialized: config_revision.is_some(),
+            },
+        })
+    }
     async fn register(&mut self) -> Result<()> {
         validate_units().await?;
         let build: BuildInfo =
@@ -208,41 +227,16 @@ impl Executor {
         let previous = if self.private.exists("journal.json")? {
             let previous = Journal::load(&self.private)?;
             ensure!(
-                previous.installation_pending.is_none()
-                    && previous
-                        .operation
-                        .as_ref()
-                        .is_none_or(|o| o.status.phase.terminal()),
+                previous.is_idle(),
                 "unfinished update; manual recovery required"
             );
             Some(previous)
         } else {
             None
         };
-        let preflight: Option<ManagedCheckOutput> =
-            serde_json::from_slice(&self.private.read("install-preflight.json", 8192, true)?)?;
-        if let Some(report) = &preflight {
-            report.validate_build(&identity.build)?;
-        }
-        let nonce = format!("{:032x}", rand::random::<u128>());
-        let launch = PendingLaunch {
-            operation_id: nonce.clone(),
-            phase_nonce: nonce.clone(),
-            launch_nonce: format!("{:032x}", rand::random::<u128>()),
-            identity: identity.clone(),
-            skip_cache_restore: false,
-            phase: Phase::AwaitingReadiness,
-            initialized: preflight.is_some(),
-        };
-        let journal = Journal::installation(
-            previous,
-            identity,
-            Installation {
-                nonce: nonce.clone(),
-                config_revision: preflight.map(|p| p.check.config_revision),
-                launch,
-            },
-        );
+        let pending = self.prepare_installation(&identity.build, identity.clone(), false)?;
+        let nonce = pending.nonce.clone();
+        let journal = Journal::installation(previous, identity, pending);
         self.persist(&journal)?;
         println!("{nonce}");
         Ok(())
@@ -251,11 +245,7 @@ impl Executor {
         if self.private.exists("journal.json")? {
             let journal = Journal::load(&self.private)?;
             ensure!(
-                journal.installation_pending.is_none()
-                    && journal
-                        .operation
-                        .as_ref()
-                        .is_none_or(|o| o.status.phase.terminal()),
+                journal.is_idle(),
                 "another installation or update is pending"
             );
             ensure!(
@@ -280,26 +270,9 @@ impl Executor {
             self.actual_hash()? == journal.installed.sha256,
             "restored identity differs"
         );
-        let report: Option<ManagedCheckOutput> =
-            serde_json::from_slice(&self.private.read("install-preflight.json", 8192, true)?)?;
-        if let Some(report) = &report {
-            report.validate_build(&current)?;
-        }
-        let revision = report.map(|report| report.check.config_revision);
-        let nonce = format!("{:032x}", rand::random::<u128>());
-        journal.installation_pending = Some(Installation {
-            nonce: nonce.clone(),
-            config_revision: revision,
-            launch: PendingLaunch {
-                operation_id: nonce.clone(),
-                phase_nonce: nonce.clone(),
-                launch_nonce: format!("{:032x}", rand::random::<u128>()),
-                identity: journal.installed.clone(),
-                skip_cache_restore: true,
-                phase: Phase::AwaitingReadiness,
-                initialized: revision.is_some(),
-            },
-        });
+        let pending = self.prepare_installation(&current, journal.installed.clone(), true)?;
+        let nonce = pending.nonce.clone();
+        journal.installation_pending = Some(pending);
         self.persist(&journal)?;
         println!("{nonce}");
         Ok(())
@@ -737,7 +710,7 @@ impl Executor {
         let rollback = phase != Phase::Starting;
         op.pending_launch = Some(PendingLaunch {
             operation_id: op.status.operation_id.clone(),
-            launch_nonce: format!("{:032x}", rand::random::<u128>()),
+            launch_nonce: random_id(),
             identity: if rollback {
                 op.old.clone()
             } else {
@@ -902,27 +875,22 @@ impl Executor {
         self.recover_journal(boot, &mut journal).await
     }
     async fn recover_journal(&mut self, boot: bool, journal: &mut Journal) -> Result<()> {
-        if journal.installation_pending.is_some() {
-            ensure!(
-                self.actual_hash()? == journal.installed.sha256,
-                "pending installation identity differs"
-            );
-            return self.publish(journal);
-        }
-        let Some(op) = &journal.operation else {
-            ensure!(
-                self.actual_hash()? == journal.installed.sha256,
-                "unknown installed binary"
-            );
-            return self.publish(journal);
+        let idle_error = if journal.installation_pending.is_some() {
+            Some("pending installation identity differs")
+        } else if journal
+            .operation
+            .as_ref()
+            .is_none_or(|op| op.status.phase.terminal())
+        {
+            Some("unknown installed binary")
+        } else {
+            None
         };
-        if op.status.phase.terminal() {
-            ensure!(
-                self.actual_hash()? == journal.installed.sha256,
-                "unknown installed binary"
-            );
+        if let Some(error) = idle_error {
+            ensure!(self.actual_hash()? == journal.installed.sha256, "{error}");
             return self.publish(journal);
         }
+        let op = journal.operation.as_ref().expect("active operation");
         if !boot && matches!(op.status.phase, Phase::Staged | Phase::AwaitingReadiness) {
             return self.publish(journal);
         }
@@ -1039,22 +1007,19 @@ fn state_directory() -> Result<Dir> {
             path == Path::new(PRIVATE_STATE) || path == Path::new("private/parins-managed"),
             "unexpected StateDirectory mapping"
         );
-        let parent = Dir::open(Path::new("/var/lib/private"), true)?;
-        let fd = rustix::fs::openat(
-            &parent.fd,
-            "parins-managed",
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )?;
-        Ok(Dir { fd })
+        Dir::open(Path::new("/var/lib/private"), true)?.open_child("parins-managed", false)
     } else {
         Dir::open(Path::new(STATE), false)
     }
 }
 
+async fn unit_property(unit: &str, property: &str) -> Result<String> {
+    systemctl(
+        &["show", unit, &format!("--property={property}"), "--value"],
+        10,
+    )
+    .await
+}
 async fn systemctl(arguments: &[&str], seconds: u64) -> Result<String> {
     use tokio::io::AsyncReadExt;
     let mut command = tokio::process::Command::new("/usr/bin/systemctl");
@@ -1146,13 +1111,11 @@ async fn validate_units() -> Result<()> {
             "unsupported unit contract"
         );
         ensure!(
-            systemctl(&["show", name, "--property=FragmentPath", "--value"], 10)
-                .await?
-                .trim()
+            unit_property(name, "FragmentPath").await?.trim()
                 == format!("/etc/systemd/system/{name}"),
             "shadowed updater unit"
         );
-        let dropins = systemctl(&["show", name, "--property=DropInPaths", "--value"], 10).await?;
+        let dropins = unit_property(name, "DropInPaths").await?;
         for path in dropins.split_whitespace() {
             ensure!(name == UNIT, "updater unit drop-ins unsupported");
             let parent = Path::new(path).parent().context("drop-in parent")?;
@@ -1198,16 +1161,13 @@ async fn validate_units() -> Result<()> {
         ("ProtectSystem", "strict"),
     ] {
         ensure!(
-            systemctl(&["show", UNIT, &format!("--property={key}"), "--value"], 10)
-                .await?
-                .trim()
-                == value,
+            unit_property(UNIT, key).await?.trim() == value,
             "effective unit contract differs"
         );
     }
     let helper = Dir::open(Path::new("/usr/libexec"), true)?;
     helper.file("parins-updater", MAX_BINARY_BYTES, true)?;
-    let command = systemctl(&["show", UNIT, "--property=ExecStart", "--value"], 10).await?;
+    let command = unit_property(UNIT, "ExecStart").await?;
     ensure!(command.matches('{').count()==1 && command.starts_with("{ path=/opt/parins-managed/parins ; argv[]=/opt/parins-managed/parins --manage --state-dir /var/lib/parins-managed --web-listen 0.0.0.0:3000 ; ignore_errors=no ; "),"effective executable contract changed");
     for property in [
         "RootDirectory",
@@ -1220,13 +1180,7 @@ async fn validate_units() -> Result<()> {
         "ExecStopPost",
     ] {
         ensure!(
-            systemctl(
-                &["show", UNIT, &format!("--property={property}"), "--value"],
-                10
-            )
-            .await?
-            .trim()
-            .is_empty(),
+            unit_property(UNIT, property).await?.trim().is_empty(),
             "effective managed unit override"
         );
     }

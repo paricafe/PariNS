@@ -90,8 +90,7 @@ async fn start(
         Some((headers, transport)) => shared.protected_mutation_permit(headers, transport)?,
         None => shared.mutation_permit()?,
     };
-    tokio::spawn(async move {
-        let _permit = permit;
+    super::run_with_permit(permit, async move {
         let filters = shared.observation.filters.clone();
         let request = request(filters.config_revision());
         let mut tasks = shared.filter_tasks.lock().await;
@@ -123,7 +122,6 @@ async fn start(
         Ok(json!({"operation_id":id}))
     })
     .await
-    .map_err(|_| super::internal())?
 }
 
 pub(super) fn api_error(err: anyhow::Error) -> ApiError {

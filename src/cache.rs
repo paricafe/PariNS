@@ -281,21 +281,16 @@ impl Cache {
             config.max_bytes * usize::from(config.negative_percent) / 100
         };
         let positive_bytes = config.max_bytes - negative_bytes;
-        let count = config
+        let mut count = config
             .shards
             .min(positive_entries.max(1))
-            .min(if negative_entries == 0 {
-                usize::MAX
-            } else {
-                negative_entries
-            })
-            .min((positive_bytes / 1024).max(1))
-            .min(if negative_entries == 0 {
-                usize::MAX
-            } else {
-                (negative_bytes / 1024).max(1)
-            })
-            .max(1);
+            .min((positive_bytes / 1024).max(1));
+        if negative_entries > 0 {
+            count = count
+                .min(negative_entries)
+                .min((negative_bytes / 1024).max(1));
+        }
+        let count = count.max(1);
         let portion = |total: usize, i: usize| total / count + usize::from(i < total % count);
         let shards = (0..count)
             .map(|i| {
@@ -470,17 +465,16 @@ impl Cache {
 
     pub fn diagnostics_snapshot(&self) -> Value {
         let mut value = self.diagnostics.snapshot();
-        let (hits, entries, revocations) = self.sharing_counts();
-        let object = value.as_object_mut().expect("diagnostics object");
-        object.insert("ecs_shared_hits".into(), json!(hits));
-        object.insert("ecs_shared_entries".into(), json!(entries));
-        object.insert("ecs_sharing_revocations".into(), json!(revocations));
+        let (mut hits, mut entries, mut revocations) = (0, 0, 0);
         let capacity: Vec<_> = self
             .shards
             .iter()
             .enumerate()
             .map(|(index, shard)| {
                 let shard = shard.lock().expect("cache shard poisoned");
+                hits += shard.counts.shared_hits;
+                entries += shard.learned;
+                revocations += shard.counts.revocations;
                 ShardSnapshot {
                     shard: index,
                     positive: shard.partitions[0].snapshot(),
@@ -488,6 +482,10 @@ impl Cache {
                 }
             })
             .collect();
+        let object = value.as_object_mut().expect("diagnostics object");
+        object.insert("ecs_shared_hits".into(), json!(hits));
+        object.insert("ecs_shared_entries".into(), json!(entries));
+        object.insert("ecs_sharing_revocations".into(), json!(revocations));
         object.insert("capacity".into(), json!({"shards":capacity}));
         value
     }
@@ -497,19 +495,6 @@ impl Cache {
             self.refresh_useful.load(Ordering::Relaxed),
             self.refresh_unused.load(Ordering::Relaxed),
         )
-    }
-
-    fn sharing_counts(&self) -> (u64, usize, u64) {
-        self.shards
-            .iter()
-            .fold((0, 0, 0), |(hits, entries, revoked), shard| {
-                let shard = shard.lock().expect("cache shard poisoned");
-                (
-                    hits + shard.counts.shared_hits,
-                    entries + shard.learned,
-                    revoked + shard.counts.revocations,
-                )
-            })
     }
 
     pub fn record_unusable_scope(&self) -> StoreDecision {

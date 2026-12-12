@@ -2,8 +2,6 @@
 
 use std::{
     collections::HashMap,
-    fs::File,
-    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
@@ -159,16 +157,13 @@ impl CertificateSet {
             self.key(role).is_some(),
             "TLS certificate role is not configured"
         );
-        let mut config =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()?
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::new(IdentityResolver {
-                    set: self.clone(),
-                    role,
-                }));
-        config.alpn_protocols = alpn.iter().map(|name| name.to_vec()).collect();
-        Ok(Arc::new(config))
+        super::server_config_with_resolver(
+            Arc::new(IdentityResolver {
+                set: self.clone(),
+                role,
+            }),
+            alpn,
+        )
     }
 }
 
@@ -246,28 +241,7 @@ fn prepare(sources: &CertificateSources, owner: Arc<()>) -> Result<PreparedCerti
 }
 
 pub(super) fn read_pem_file(path: &Path) -> Result<Vec<u8>> {
-    let file = File::from(
-        rustix::fs::open(
-            path,
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC | rustix::fs::OFlags::NONBLOCK,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(std::io::Error::from)?,
-    );
-    let metadata = file.metadata()?;
-    ensure!(metadata.is_file(), "TLS material must be a regular file");
-    ensure!(
-        metadata.len() <= MAX_PEM_BYTES as u64,
-        "TLS PEM exceeds the 64 KiB size limit"
-    );
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_PEM_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= MAX_PEM_BYTES,
-        "TLS PEM exceeds the 64 KiB size limit"
-    );
-    Ok(bytes)
+    crate::private_files::read_regular(path, MAX_PEM_BYTES as u64, "TLS material")
 }
 
 #[cfg(test)]

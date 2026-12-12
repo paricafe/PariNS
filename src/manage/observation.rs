@@ -171,12 +171,7 @@ impl Observation {
         let cache = resolver.as_ref().map(|r| r.cache());
         health.ready &= phase == Phase::Stable;
         let transport = self.active.lock().unwrap().snapshot.clone();
-        let mut certificates = transport
-            .certificates
-            .as_ref()
-            .map(|set| json!(set.summary()))
-            .unwrap_or_else(|| json!({"certificate_generation":0,"roles":[]}));
-        certificates["last_reload"] = json!(view.last_reload);
+        let certificates = transport.certificate_status(&view.last_reload);
         json!({
             "running": running.is_some(),
             "lifecycle_phase": phase,

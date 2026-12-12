@@ -214,50 +214,31 @@ fn storage_error(err: crate::storage::Error) -> ApiError {
 }
 
 fn history_options(query: &str) -> std::result::Result<crate::storage::HistoryOptions, ApiError> {
+    let bad = |message| error(StatusCode::BAD_REQUEST, "INVALID_REQUEST", message);
     let mut input = serde_json::Map::new();
     if !query.is_empty() {
         for field in query.split('&') {
-            let (name, value) = field.split_once('=').ok_or_else(|| {
-                error(
-                    StatusCode::BAD_REQUEST,
-                    "INVALID_REQUEST",
-                    "Invalid history query",
-                )
-            })?;
+            let (name, value) = field
+                .split_once('=')
+                .ok_or_else(|| bad("Invalid history query"))?;
             if input.contains_key(name) {
-                return Err(error(
-                    StatusCode::BAD_REQUEST,
-                    "INVALID_REQUEST",
-                    "Duplicate history option",
-                ));
+                return Err(bad("Duplicate history option"));
             }
             let value = match name {
                 "range" => json!(value),
                 "from_ms" | "to_ms" | "max_points" => {
-                    json!(value.parse::<u64>().map_err(|_| error(
-                        StatusCode::BAD_REQUEST,
-                        "INVALID_REQUEST",
-                        "Invalid history number"
-                    ))?)
+                    json!(
+                        value
+                            .parse::<u64>()
+                            .map_err(|_| bad("Invalid history number"))?
+                    )
                 }
-                _ => {
-                    return Err(error(
-                        StatusCode::BAD_REQUEST,
-                        "INVALID_REQUEST",
-                        "Unknown history option",
-                    ));
-                }
+                _ => return Err(bad("Unknown history option")),
             };
             input.insert(name.to_owned(), value);
         }
     }
-    serde_json::from_value(Value::Object(input)).map_err(|_| {
-        error(
-            StatusCode::BAD_REQUEST,
-            "INVALID_REQUEST",
-            "Invalid history options",
-        )
-    })
+    serde_json::from_value(Value::Object(input)).map_err(|_| bad("Invalid history options"))
 }
 fn decode<T: serde::de::DeserializeOwned>(body: &[u8]) -> std::result::Result<T, ApiError> {
     serde_json::from_slice(body)
@@ -275,12 +256,17 @@ impl Shared {
         Ok(permit)
     }
 
-    fn mutation_permit(&self) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
-        let permit = self
-            .mutation
+    fn try_mutation_permit(
+        &self,
+    ) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+        self.mutation
             .clone()
             .try_acquire_owned()
-            .map_err(|_| error(StatusCode::CONFLICT, "BUSY", "Another change is running"))?;
+            .map_err(|_| error(StatusCode::CONFLICT, "BUSY", "Another change is running"))
+    }
+
+    fn mutation_permit(&self) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+        let permit = self.try_mutation_permit()?;
         if self
             .observation
             .updates
@@ -294,6 +280,34 @@ impl Shared {
             ));
         }
         Ok(permit)
+    }
+
+    async fn verify_setup_token(&self, supplied: &str) -> std::result::Result<(), ApiError> {
+        let store = {
+            let manager = self.manager.lock().await;
+            if manager.saved.is_some() {
+                return Err(already_setup());
+            }
+            manager.store.clone()
+        };
+        let expected = tokio::task::spawn_blocking(move || store.setup_token())
+            .await
+            .map_err(|_| internal())?;
+        let Ok(expected) = expected else {
+            return Err(if self.manager.lock().await.saved.is_some() {
+                already_setup()
+            } else {
+                internal()
+            });
+        };
+        if !secret_matches(supplied, &expected) {
+            return Err(error(
+                StatusCode::FORBIDDEN,
+                "SETUP_TOKEN",
+                "Invalid setup token",
+            ));
+        }
+        Ok(())
     }
 
     fn ensure_current(&self, transport: &Snapshot) -> std::result::Result<(), ApiError> {
@@ -341,7 +355,7 @@ impl Shared {
     ) -> std::result::Result<(), ApiError> {
         let session = self
             .find_session(headers, transport)?
-            .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "Sign in required"))?;
+            .ok_or_else(unauthorized)?;
         verify_binding(headers, &session)
     }
 
@@ -395,9 +409,34 @@ fn secret_matches(supplied: &str, expected: &str) -> bool {
         ) == 0
 }
 
-fn invalid_setup_token() -> ApiError {
-    error(StatusCode::FORBIDDEN, "SETUP_TOKEN", "Invalid setup token")
+fn unauthorized() -> ApiError {
+    error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "Sign in required")
 }
+fn origin_forbidden() -> ApiError {
+    error(StatusCode::FORBIDDEN, "ORIGIN", "Unexpected Host or Origin")
+}
+fn no_backup() -> ApiError {
+    error(
+        StatusCode::CONFLICT,
+        "NO_BACKUP",
+        "No previous configuration",
+    )
+}
+async fn run_with_permit<T: Send + 'static>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    work: impl Future<Output = std::result::Result<T, ApiError>> + Send + 'static,
+) -> std::result::Result<T, ApiError> {
+    tokio::spawn(async move {
+        let _permit = permit;
+        work.await
+    })
+    .await
+    .map_err(|_| internal())?
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
 
 fn already_setup() -> ApiError {
     error(
@@ -569,30 +608,11 @@ async fn api(
         ("POST", "/api/setup/preview") => {
             shared.auth.attempt(peer.ip())?;
             let document: Document = decode(body)?;
-            let store = {
-                let manager = shared.manager.lock().await;
-                if manager.saved.is_some() {
-                    return Err(already_setup());
-                }
-                manager.store.clone()
-            };
             let supplied = headers
                 .get("x-parins-setup")
                 .and_then(|value| value.to_str().ok())
                 .unwrap_or("");
-            let expected = tokio::task::spawn_blocking(move || store.setup_token())
-                .await
-                .map_err(|_| internal())?;
-            let Ok(expected) = expected else {
-                return Err(if shared.manager.lock().await.saved.is_some() {
-                    already_setup()
-                } else {
-                    internal()
-                });
-            };
-            if !secret_matches(supplied, &expected) {
-                return Err(invalid_setup_token());
-            }
+            shared.verify_setup_token(supplied).await?;
             let (change, validation) = {
                 let manager = shared.manager.lock().await;
                 if manager.saved.is_some() {
@@ -612,12 +632,15 @@ async fn api(
         ("POST", "/api/login") => {
             shared.auth.attempt(peer.ip())?;
             let credentials: Credentials = decode(body)?;
-            if credentials.username.len() > 64 || credentials.password.len() > 256 {
-                return Err(error(
+            let login_failed = || {
+                error(
                     StatusCode::UNAUTHORIZED,
                     "LOGIN_FAILED",
                     "Invalid credentials",
-                ));
+                )
+            };
+            if credentials.username.len() > 64 || credentials.password.len() > 256 {
+                return Err(login_failed());
             }
             let saved = shared
                 .manager
@@ -652,21 +675,13 @@ async fn api(
                 })
                 .await?;
             if !valid {
-                return Err(error(
-                    StatusCode::UNAUTHORIZED,
-                    "LOGIN_FAILED",
-                    "Invalid credentials",
-                ));
+                return Err(login_failed());
             }
             let manager = shared.manager.lock().await;
             if !verified.matches(manager.saved.as_ref())
                 || manager.turnstile.generation != admission.generation
             {
-                return Err(error(
-                    StatusCode::UNAUTHORIZED,
-                    "LOGIN_FAILED",
-                    "Invalid credentials",
-                ));
+                return Err(login_failed());
             }
             let session = shared.session(&transport)?;
             *cookie = Some(session.token.clone());
@@ -687,21 +702,8 @@ async fn api(
             let control = shared.clone();
             let host = host.to_owned();
             let original = transport.clone();
-            let result = tokio::spawn(async move {
-                let _permit = permit;
-                let manager = control.manager.lock().await;
-                if manager.saved.is_some() {
-                    return Err(already_setup());
-                }
-                let store = manager.store.clone();
-                drop(manager);
-                let expected = tokio::task::spawn_blocking(move || store.setup_token())
-                    .await
-                    .map_err(|_| internal())?
-                    .map_err(|_| internal())?;
-                if !secret_matches(&supplied, &expected) {
-                    return Err(invalid_setup_token());
-                }
+            let (change, next, session) = run_with_permit(permit, async move {
+                control.verify_setup_token(&supplied).await?;
                 store::validate_username(&setup.username).map_err(invalid)?;
                 let hash = control
                     .auth
@@ -726,22 +728,16 @@ async fn api(
                 let mut manager = control.manager.lock().await;
                 manager.commit(prepared).await.map_err(invalid)?;
                 let next = control.active.lock().unwrap().snapshot.clone();
-                let session = if next.realm == original.realm {
-                    Some(control.session(&original)?)
-                } else {
-                    None
-                };
-                Ok::<_, ApiError>((change, next, session))
+                let session = (next.realm == original.realm)
+                    .then(|| control.session(&original))
+                    .transpose()?;
+                Ok((change, next, session))
             })
-            .await
-            .map_err(|_| internal())?;
-            let (change, next, session) = result?;
-            let Some(session) = session else {
-                return Ok(json!({"setup_required":false,"authenticated":false,
-                    "session":null,"transport":next.view(),"transport_change":change}));
-            };
-            *cookie = Some(session.token.clone());
-            let mut view = with_transport(session_view(false, Some(&session)), &transport);
+            .await?;
+            if let Some(session) = &session {
+                *cookie = Some(session.token.clone());
+            }
+            let mut view = with_transport(session_view(false, session.as_ref()), &next);
             view["transport_change"] = change;
             return Ok(view);
         }
@@ -778,33 +774,21 @@ async fn api(
         ("GET", "/api/updates") => Ok(shared.observation.updates.view()),
         ("POST", "/api/updates/apply") => {
             let input: updates::operation::Apply = decode(body)?;
-            let permit =
-                shared.mutation.clone().try_acquire_owned().map_err(|_| {
-                    error(StatusCode::CONFLICT, "BUSY", "Another change is running")
-                })?;
+            let permit = shared.try_mutation_permit()?;
             shared.authorized(headers, &transport)?;
-            tokio::spawn(async move {
-                let _permit = permit;
+            run_with_permit(permit, async move {
                 let operation_id = updates::operation::accept(&shared, input)
                     .await
                     .map_err(update_apply_error)?;
                 Ok(json!({"operation_id":operation_id,"status_url":"/api/updates"}))
             })
             .await
-            .map_err(|_| internal())?
         }
         ("POST", "/api/updates/check") => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Check {}
-            let _: Check = decode(body)?;
-            let permit =
-                shared.mutation.clone().try_acquire_owned().map_err(|_| {
-                    error(StatusCode::CONFLICT, "BUSY", "Another change is running")
-                })?;
+            let _: Empty = decode(body)?;
+            let permit = shared.try_mutation_permit()?;
             shared.authorized(headers, &transport)?;
-            tokio::spawn(async move {
-                let _permit = permit;
+            run_with_permit(permit, async move {
                 let updates = shared.observation.updates.clone();
                 updates.request_check().await.map_err(|(code, retry)| {
                     error(
@@ -820,7 +804,6 @@ async fn api(
                 Ok(json!({"accepted":true,"status_url":"/api/updates"}))
             })
             .await
-            .map_err(|_| internal())?
         }
         ("GET", "/api/status") => Ok(shared.observation.status()),
         ("GET", "/api/stats") => {
@@ -846,8 +829,7 @@ async fn api(
                 _ => (decode::<HistoryClear>(body)?.history_epoch, 2),
             };
             let permit = shared.protected_mutation_permit(headers, &transport)?;
-            tokio::spawn(async move {
-                let _permit = permit;
+            run_with_permit(permit, async move {
                 let services = shared.observation.services.clone();
                 let result = match action {
                     0 => services.storage.clear_logs(epoch).await,
@@ -858,28 +840,21 @@ async fn api(
                 Ok(json!({"removed":result.removed,"epoch":result.epoch}))
             })
             .await
-            .map_err(|_| internal())?
         }
         ("POST", "/api/certificates/reload") => {
-            #[derive(serde::Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Reload {}
-            let _: Reload = decode(body)?;
+            let _: Empty = decode(body)?;
             let permit = shared.protected_mutation_permit(headers, &transport)?;
-            tokio::spawn(async move {
-                let _permit = permit;
+            run_with_permit(permit, async move {
                 Manager::reload_certificates(&shared.manager, "api")
                     .await
                     .map_err(invalid)
             })
             .await
-            .map_err(|_| internal())?
         }
         ("POST", "/api/certificates/import") => {
             let input: CertificateImport = decode(body)?;
             let permit = shared.protected_mutation_permit(headers, &transport)?;
-            tokio::spawn(async move {
-                let _permit = permit;
+            run_with_permit(permit, async move {
                 let dir = shared.observation.store_dir.clone();
                 let result = tokio::task::spawn_blocking(move || {
                     certificates::import(&dir, &input.certificate_pem, &input.private_key_pem)
@@ -890,7 +865,6 @@ async fn api(
                 Ok(json!({"identity": result}))
             })
             .await
-            .map_err(|_| internal())?
         }
         ("POST", "/api/cache/inspect") => {
             let input: cache::Inspect = decode(body)?;
@@ -976,13 +950,7 @@ async fn api(
                     "Configuration changed; reload before restoring",
                 ));
             }
-            let previous = saved.previous.as_ref().ok_or_else(|| {
-                error(
-                    StatusCode::CONFLICT,
-                    "NO_BACKUP",
-                    "No previous configuration",
-                )
-            })?;
+            let previous = saved.previous.as_ref().ok_or_else(no_backup)?;
             let change = shared
                 .observation
                 .transport_change(previous, host)
@@ -999,8 +967,7 @@ async fn api(
             };
             let permit = shared.protected_mutation_permit(headers, &transport)?;
             let host = host.to_owned();
-            tokio::spawn(async move {
-                let _permit = permit;
+            run_with_permit(permit, async move {
                 let manager = shared.manager.lock().await;
                 let saved = manager.saved.as_ref().ok_or_else(internal)?;
                 if revision != saved.revision {
@@ -1013,13 +980,7 @@ async fn api(
                 if toml.as_ref() == Some(&saved.toml) {
                     return Ok(json!({"revision":saved.revision,"restart_required":false,"transport_change":null}));
                 }
-                let toml = toml.or_else(|| saved.previous.clone()).ok_or_else(|| {
-                    error(
-                        StatusCode::CONFLICT,
-                        "NO_BACKUP",
-                        "No previous configuration",
-                    )
-                })?;
+                let toml = toml.or_else(|| saved.previous.clone()).ok_or_else(no_backup)?;
                 let change = manager.transport_change(&toml, &host).map_err(invalid)?;
                 if change["requires_http_confirmation"] == true && !allow_http_downgrade {
                     return Err(error(StatusCode::CONFLICT, "HTTP_DOWNGRADE_CONFIRMATION_REQUIRED", "Confirm switching management to HTTP"));
@@ -1039,7 +1000,6 @@ async fn api(
                 Ok(json!({"revision":revision,"restart_required":restarted,"transport_change":change}))
             })
             .await
-            .map_err(|_| internal())?
         }
         _ => Err(error(
             StatusCode::NOT_FOUND,
@@ -1127,11 +1087,7 @@ async fn handle_inner(
             }
         })
     {
-        return Err(error(
-            StatusCode::FORBIDDEN,
-            "ORIGIN",
-            "Unexpected Host or Origin",
-        ));
+        return Err(origin_forbidden());
     }
     let path = parts.uri.path().to_owned();
     let path = path.as_str();
@@ -1154,11 +1110,7 @@ async fn handle_inner(
         return Err(error(StatusCode::NOT_FOUND, "NOT_FOUND", "Not found"));
     }
     if parts.headers.contains_key(header::AUTHORIZATION) {
-        return Err(error(
-            StatusCode::UNAUTHORIZED,
-            "UNAUTHORIZED",
-            "Sign in required",
-        ));
+        return Err(unauthorized());
     }
     if parts.method == "GET" && path == live::PATH {
         return live::upgrade(&shared, &transport, parts).await;
@@ -1264,17 +1216,14 @@ pub async fn serve(
         snapshot: Arc::new(Snapshot::initial()),
         sessions: Vec::new(),
     }));
-    let manager = Arc::new(tokio::sync::Mutex::new(
-        Manager::open(store, address, active.clone()).await?,
-    ));
-    let filter_service = manager.lock().await.filters.clone();
+    let manager = Manager::open(store, address, active.clone()).await?;
+    let filter_service = manager.filters.clone();
+    let observation = manager.observation.clone();
+    let manager = Arc::new(tokio::sync::Mutex::new(manager));
     let shared = Arc::new(Shared {
         filter_tasks: tokio::sync::Mutex::new(JoinSet::new()),
         live: Default::default(),
-        observation: {
-            let owner = manager.lock().await;
-            owner.observation.clone()
-        },
+        observation,
         manager: manager.clone(),
         active: active.clone(),
         auth: auth_budget::Budget::new(),

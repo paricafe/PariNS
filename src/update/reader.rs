@@ -26,14 +26,7 @@ static DOWNLOAD: Semaphore = Semaphore::const_new(1);
 
 impl From<ContractError> for ReaderError {
     fn from(value: ContractError) -> Self {
-        Self::new(match value {
-            ContractError::InvalidVersion => "invalid_version",
-            ContractError::InvalidManifest => "invalid_manifest",
-            ContractError::ReleaseIncomplete => "release_incomplete",
-            ContractError::ReleaseChanged => "release_changed",
-            ContractError::ManualRequired => "manual_upgrade_required",
-            ContractError::NotNewer => "not_newer",
-        })
+        Self::new(value.code())
     }
 }
 

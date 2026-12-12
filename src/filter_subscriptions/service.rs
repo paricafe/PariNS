@@ -7,7 +7,7 @@ use super::{
     download::SubscriptionReader,
     handle::PolicyHandle,
     settings::{Format, Settings},
-    store::{SourceRecord, Store, WorkPin},
+    store::{ReadOnlyStore, SourceRecord, Store, WorkPin},
 };
 use crate::{clock::unix_secs, policy::Policy};
 use anyhow::{Context, Result, ensure};
@@ -246,16 +246,7 @@ impl Service {
                 let material = material::read_only(&owner.path, &settings, &local)?;
                 if settings.effective().next().is_some() {
                     let view = Store::read_only(&owner.path)?;
-                    let records = view.records().to_vec();
-                    let ready = records
-                        .iter()
-                        .filter(|record| view.verified_content(&record.fingerprint).is_ok())
-                        .map(|r| r.fingerprint.clone())
-                        .collect();
-                    let mut state = owner.state.lock().unwrap();
-                    state.records = records;
-                    state.ready = ready;
-                    state.content_revision = view.revision();
+                    owner.observe_view(&view, None);
                 }
                 return Ok(material);
             }
@@ -714,27 +705,30 @@ impl Service {
         }
         Ok(())
     }
-    fn observe_store(&self, store: &Store) {
-        let records = store.records().to_vec();
+    fn observe_view(&self, view: &ReadOnlyStore, disk_bytes: Option<Result<u64>>) {
+        let records = view.records().to_vec();
         let ready = records
             .iter()
-            .filter(|r| store.verified_content(&r.fingerprint).is_ok())
+            .filter(|r| view.verified_content(&r.fingerprint).is_ok())
             .map(|r| r.fingerprint.clone())
             .collect();
-        let disk_bytes = store.disk_bytes();
         let mut state = self.state.lock().unwrap();
         state.records = records;
         state.ready = ready;
         match disk_bytes {
-            Ok(bytes) => {
+            Some(Ok(bytes)) => {
                 state.disk_bytes = bytes;
                 if state.ready_policy && !self.deferred.load(Ordering::Acquire) {
                     state.unavailable = None;
                 }
             }
-            Err(_) => state.unavailable = Some("subscription_storage_unavailable".into()),
-        };
-        state.content_revision = store.revision();
+            Some(Err(_)) => state.unavailable = Some("subscription_storage_unavailable".into()),
+            None => {}
+        }
+        state.content_revision = view.revision();
+    }
+    fn observe_store(&self, store: &Store) {
+        self.observe_view(store, Some(store.disk_bytes()));
     }
 }
 

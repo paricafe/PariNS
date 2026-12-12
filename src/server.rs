@@ -709,16 +709,11 @@ impl Server {
         if current.generation == self.generation && current.state == state {
             return;
         }
-        if state == State::Running {
-            self.services
-                .set_dns_health(State::Running, self.generation, None);
-        } else {
-            self.services.set_dns_health(
-                State::Degraded,
-                self.generation,
-                Some("listener_unavailable"),
-            );
-        }
+        self.services.set_dns_health(
+            state,
+            self.generation,
+            (state != State::Running).then_some("listener_unavailable"),
+        );
     }
 
     pub async fn run(mut self, shutdown: impl Future<Output = ()>) -> Result<()> {
@@ -831,18 +826,12 @@ async fn serve_plain(
             Some(result) = tasks.join_next(), if !tasks.is_empty() => ingress.settle("plain DNS", result),
             accepted = accepting.accept() => {
                 let (stream, peer) = match accepted { Ok(value) => value, Err(error) => break Err(error.into()) };
-                let Ok(permit) = ingress.connections.clone().try_acquire_owned() else {
-                    metrics.inc(Counter::ConnectionsRejected);
-                    continue
-                };
-                let Some(source) = ingress.admit_connection(peer.ip()) else {
-                    metrics.inc(Counter::ConnectionsRejected);
+                let Some(permit) = ingress.admit_tcp_connection(peer.ip()) else {
                     continue;
                 };
                 let context = ingress.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
-                    let _source = source;
                     serve_tcp(stream, peer.ip(), context).await;
                 });
             }
@@ -870,10 +859,7 @@ async fn serve_plain(
                     metrics.inc(Counter::UdpDropped);
                     continue;
                 };
-                let admitted = ingress.admit_query(peer.ip()).and_then(|source| {
-                    Some((source, ingress.queries.clone().try_acquire_owned().ok()?))
-                });
-                let Some((source, permit)) = admitted else {
+                let Some((source, permit)) = ingress.admit_query_permits(peer.ip()) else {
                     metrics.inc(Counter::UdpDropped);
                     let now = tokio::time::Instant::now();
                     if now >= next_rejection_log {
@@ -936,10 +922,7 @@ async fn serve_tcp(
         };
         let Ok(Ok(bytes)) = frame else { return };
         resolver.metrics().inc(Counter::TcpReceived);
-        let admitted = ingress
-            .admit_query(peer)
-            .and_then(|source| Some((source, ingress.queries.clone().try_acquire_owned().ok()?)));
-        let (response, delivery) = match admitted {
+        let (response, delivery) = match ingress.admit_query_permits(peer) {
             Some((_source, _permit)) => {
                 let (reply, delivery) = resolver.resolve_for_delivery(&bytes, peer, "tcp").await;
                 (reply.map(|reply| reply.message), Some(delivery))

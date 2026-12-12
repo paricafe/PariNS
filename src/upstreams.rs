@@ -206,14 +206,7 @@ impl Endpoint {
             valid_address(SocketAddr::new(ip, port))?;
         } else {
             ensure!(
-                host.len() <= 253
-                    && host.split('.').all(|label| !label.is_empty()
-                        && label.len() <= 63
-                        && !label.starts_with('-')
-                        && !label.ends_with('-')
-                        && label
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || c == b'-')),
+                crate::config::is_valid_hostname(&host),
                 "invalid upstream hostname"
             );
         }

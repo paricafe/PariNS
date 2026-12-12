@@ -69,7 +69,51 @@ pub struct WorkCandidate {
     failures: Vec<(String, StoredStatus)>,
 }
 
+fn refresh_sources<'a>(
+    settings: &'a Settings,
+    source_id: Option<&'a str>,
+    automatic: bool,
+) -> impl Iterator<Item = &'a super::super::settings::SourceSettings> {
+    settings.sources.iter().filter(move |source| {
+        source_id.map_or(settings.enabled && source.enabled, |id| id == source.id)
+            && (!automatic || source.auto_update)
+    })
+}
+
 impl Service {
+    fn with_store<T>(&self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+        let mut locked = self.store.lock().unwrap();
+        let store = locked
+            .as_mut()
+            .context(Failure::new("subscription_storage_unavailable"))?;
+        f(store)
+    }
+    async fn compile_work_material(
+        self: &Arc<Self>,
+        work: &Work,
+        replacements: Vec<SourceRecord>,
+    ) -> Result<Material> {
+        let owner = self.clone();
+        let local = work.local.clone();
+        let settings = work.settings.clone();
+        let lease = work.lease.clone();
+        let deadline = work.deadline;
+        tokio::task::spawn_blocking(move || {
+            let _lease = lease;
+            owner.with_store(|store| {
+                material::compile(
+                    store,
+                    &settings,
+                    &local,
+                    &replacements,
+                    owner.live_bytes(&local),
+                    true,
+                    || check_work(&owner, deadline),
+                )
+            })
+        })
+        .await?
+    }
     pub async fn begin(self: &Arc<Self>, request: WorkRequest) -> Result<Begin> {
         let owner = self.clone();
         tokio::task::spawn_blocking(move || owner.begin_sync(request, false)).await?
@@ -136,14 +180,9 @@ impl Service {
                         );
                     }
                 }
-                let selected = state.settings.sources.iter().filter(|s| {
-                    source_id
-                        .as_ref()
-                        .map_or(state.settings.enabled && s.enabled, |id| id == &s.id)
-                });
-                for source in selected {
-                    let fp = source.identity()?.fingerprint;
-                    if !*automatic {
+                if !*automatic {
+                    for source in refresh_sources(&state.settings, source_id.as_deref(), false) {
+                        let fp = source.identity()?.fingerprint;
                         ensure!(
                             state
                                 .records
@@ -195,14 +234,9 @@ impl Service {
                     ..
                 } => {
                     let state = self.state.lock().unwrap();
-                    state.settings.sources.iter().any(|source| {
-                        source_id
-                            .as_ref()
-                            .map_or(state.settings.enabled && source.enabled, |id| {
-                                id == &source.id
-                            })
-                            && (!*automatic || source.auto_update)
-                    })
+                    refresh_sources(&state.settings, source_id.as_deref(), *automatic)
+                        .next()
+                        .is_some()
                 }
             };
             store.collect_for_download(
@@ -260,16 +294,7 @@ impl Service {
                 source_id,
                 automatic,
                 ..
-            } => work
-                .settings
-                .sources
-                .iter()
-                .filter(|s| {
-                    source_id
-                        .as_ref()
-                        .map_or(work.settings.enabled && s.enabled, |id| id == &s.id)
-                })
-                .filter(|s| !*automatic || s.auto_update)
+            } => refresh_sources(&work.settings, source_id.as_deref(), *automatic)
                 .map(|s| Ok((s.identity()?, s.update_interval_hours)))
                 .collect::<Result<_>>()?,
         };
@@ -328,30 +353,7 @@ impl Service {
         check_work(self, work.deadline)?;
         let material = if !records.is_empty() && matches!(work.request, WorkRequest::Refresh { .. })
         {
-            let owner = self.clone();
-            let local = work.local.clone();
-            let settings = work.settings.clone();
-            let replacements = records.clone();
-            let lease = work.lease.clone();
-            let deadline = work.deadline;
-            let material = tokio::task::spawn_blocking(move || {
-                let _lease = lease;
-                let mut locked = owner.store.lock().unwrap();
-                let store = locked
-                    .as_mut()
-                    .context(Failure::new("subscription_storage_unavailable"))?;
-                material::compile(
-                    store,
-                    &settings,
-                    &local,
-                    &replacements,
-                    owner.live_bytes(&local),
-                    true,
-                    || check_work(&owner, deadline),
-                )
-            })
-            .await??;
-            Some(material)
+            Some(self.compile_work_material(&work, records.clone()).await?)
         } else {
             None
         };
@@ -377,25 +379,23 @@ impl Service {
         let lease = work.lease.clone();
         let staged = tokio::task::spawn_blocking(move || {
             let _lease = lease;
-            let mut locked = owner.store.lock().unwrap();
-            let store = locked
-                .as_mut()
-                .context(Failure::new("subscription_storage_unavailable"))?;
-            if reuse
-                && let Some((record, _)) =
-                    store.read_prepared(&identity.fingerprint, unix_secs())?
-            {
-                let pin = store.pin(&record.sha256)?;
-                return Ok::<_, anyhow::Error>(Err((record, pin)));
-            }
-            let old = store
-                .verified_content(&identity.fingerprint)
-                .ok()
-                .map(|(r, _)| r);
-            let stage = store
-                .begin_staging(MAX_BYTES)
-                .map_err(|_| Failure::new("subscription_disk_limit"))?;
-            Ok(Ok((stage, old)))
+            owner.with_store(|store| {
+                if reuse
+                    && let Some((record, _)) =
+                        store.read_prepared(&identity.fingerprint, unix_secs())?
+                {
+                    let pin = store.pin(&record.sha256)?;
+                    return Ok::<_, anyhow::Error>(Err((record, pin)));
+                }
+                let old = store
+                    .verified_content(&identity.fingerprint)
+                    .ok()
+                    .map(|(r, _)| r);
+                let stage = store
+                    .begin_staging(MAX_BYTES)
+                    .map_err(|_| Failure::new("subscription_disk_limit"))?;
+                Ok(Ok((stage, old)))
+            })
         })
         .await??;
         let (stage, old) = match staged {
@@ -442,69 +442,68 @@ impl Service {
         let deadline = work.deadline;
         tokio::task::spawn_blocking(move || {
             let _lease = lease;
-            let mut locked = owner.store.lock().unwrap();
-            let store = locked
-                .as_mut()
-                .context(Failure::new("subscription_storage_unavailable"))?;
-            let accepted = (|| -> Result<_> {
-                owner.check_open()?;
-                let outcome = result?;
-                check_work(&owner, deadline)?;
-                match outcome {
-                    DownloadOutcome::NotModified => Ok(None),
-                    DownloadOutcome::Downloaded(downloaded) => {
-                        let mut file = file?;
-                        file.rewind()?;
-                        let mut builder = Builder::new(limits)?;
-                        let parsed = builder.parse_source(
-                            material::CheckedReader {
-                                reader: BufReader::with_capacity(16 * 1024, file),
-                                check: || check_work(&owner, deadline),
-                            },
-                            source.format,
-                            0,
-                        );
-                        check_work(&owner, deadline)?;
-                        let stats = parsed?;
-                        ensure!(
-                            stats.decoded_bytes as u64 == downloaded.bytes,
-                            Failure::new("subscription_parse")
-                        );
-                        Ok(Some(PreparedMetadata {
-                            fingerprint: source.fingerprint,
-                            sha256: downloaded.sha256,
-                            bytes: downloaded.bytes,
-                            rules: stats.input_rules as u64,
-                            validators: downloaded.validators,
-                        }))
+            owner.with_store(|store| {
+                let accepted = (|| -> Result<_> {
+                    owner.check_open()?;
+                    let outcome = result?;
+                    check_work(&owner, deadline)?;
+                    match outcome {
+                        DownloadOutcome::NotModified => Ok(None),
+                        DownloadOutcome::Downloaded(downloaded) => {
+                            let mut file = file?;
+                            file.rewind()?;
+                            let mut builder = Builder::new(limits)?;
+                            let parsed = builder.parse_source(
+                                material::CheckedReader {
+                                    reader: BufReader::with_capacity(16 * 1024, file),
+                                    check: || check_work(&owner, deadline),
+                                },
+                                source.format,
+                                0,
+                            );
+                            check_work(&owner, deadline)?;
+                            let stats = parsed?;
+                            ensure!(
+                                stats.decoded_bytes as u64 == downloaded.bytes,
+                                Failure::new("subscription_parse")
+                            );
+                            Ok(Some(PreparedMetadata {
+                                fingerprint: source.fingerprint,
+                                sha256: downloaded.sha256,
+                                bytes: downloaded.bytes,
+                                rules: stats.input_rules as u64,
+                                validators: downloaded.validators,
+                            }))
+                        }
                     }
-                }
-            })();
-            let metadata = match accepted {
-                Ok(v) => v,
-                Err(e) => {
-                    store.discard(stage)?;
-                    return Err(e);
-                }
-            };
-            let mut record = match metadata {
-                Some(metadata) => store.install_object(stage, metadata, unix_secs())?,
-                None => {
-                    store.discard(stage)?;
-                    let mut record = old.context(Failure::new("subscription_material_missing"))?;
-                    record.prepared_at = unix_secs();
-                    record
-                }
-            };
-            record.status = StoredStatus {
-                last_attempt: Some(unix_secs()),
-                next_update: Some(periodic(unix_secs(), interval)),
-                failures: 0,
-                last_error: None,
-                error_line: None,
-            };
-            let pin = store.pin(&record.sha256)?;
-            Ok((record, pin))
+                })();
+                let metadata = match accepted {
+                    Ok(v) => v,
+                    Err(e) => {
+                        store.discard(stage)?;
+                        return Err(e);
+                    }
+                };
+                let mut record = match metadata {
+                    Some(metadata) => store.install_object(stage, metadata, unix_secs())?,
+                    None => {
+                        store.discard(stage)?;
+                        let mut record =
+                            old.context(Failure::new("subscription_material_missing"))?;
+                        record.prepared_at = unix_secs();
+                        record
+                    }
+                };
+                record.status = StoredStatus {
+                    last_attempt: Some(unix_secs()),
+                    next_update: Some(periodic(unix_secs(), interval)),
+                    failures: 0,
+                    last_error: None,
+                    error_line: None,
+                };
+                let pin = store.pin(&record.sha256)?;
+                Ok((record, pin))
+            })
         })
         .await?
     }
@@ -516,72 +515,70 @@ impl Service {
                 Arc::ptr_eq(&owner, &candidate.work.service),
                 Failure::new("revision_conflict")
             );
-            let mut locked = owner.store.lock().unwrap();
-            let store = locked
-                .as_mut()
-                .context(Failure::new("subscription_storage_unavailable"))?;
-            let mut state = owner.state.lock().unwrap();
-            check_work(&owner, candidate.work.deadline)?;
-            ensure!(
-                state.revision == candidate.work.request.revision()
-                    && state.local.semantic_digest() == candidate.work.local_digest,
-                Failure::new("revision_conflict")
-            );
-            ensure!(
-                store.revision() == candidate.work.content_revision,
-                Failure::new("revision_conflict")
-            );
-            let outcome = store.commit_batch_with_check(
-                candidate.records.clone(),
-                &candidate.failures,
-                candidate.work.content_revision,
-                || check_work(&owner, candidate.work.deadline),
-            )?;
-            if let Some(material) = candidate.material {
-                state.input_rules = material.policy.input_rules();
-                state.ready_policy = true;
-                if owner.handle.snapshot().policy.publication_digest()
-                    != material.policy.publication_digest()
+            owner.with_store(|store| {
+                let mut state = owner.state.lock().unwrap();
+                check_work(&owner, candidate.work.deadline)?;
+                ensure!(
+                    state.revision == candidate.work.request.revision()
+                        && state.local.semantic_digest() == candidate.work.local_digest,
+                    Failure::new("revision_conflict")
+                );
+                ensure!(
+                    store.revision() == candidate.work.content_revision,
+                    Failure::new("revision_conflict")
+                );
+                let outcome = store.commit_batch_with_check(
+                    candidate.records.clone(),
+                    &candidate.failures,
+                    candidate.work.content_revision,
+                    || check_work(&owner, candidate.work.deadline),
+                )?;
+                if let Some(material) = candidate.material {
+                    state.input_rules = material.policy.input_rules();
+                    state.ready_policy = true;
+                    if owner.handle.snapshot().policy.publication_digest()
+                        != material.policy.publication_digest()
+                    {
+                        owner.handle.publish(material.policy);
+                    }
+                    state.input_digest = Some(material.material_digest);
+                    state.unavailable = None;
+                    state.index_pin = material.index_pin;
+                }
+                state.content_revision = store.revision();
+                let id = candidate.work.id.clone();
+                if let Some(operation) = state.operation.as_mut().filter(|op| op.id == id) {
+                    operation.status = if candidate.failures.is_empty() {
+                        "succeeded"
+                    } else {
+                        "failed"
+                    }
+                    .into();
+                    operation.error = candidate.failures.first().map(|(_, status)| Failure {
+                        code: status
+                            .last_error
+                            .clone()
+                            .unwrap_or_else(|| "subscription_download".into()),
+                        line: status.error_line,
+                    });
+                    operation.finished_at = Some(unix_secs());
+                    if let Some(record) = candidate.records.first() {
+                        operation.sha256 = Some(record.sha256.clone());
+                        operation.rules = Some(record.rules);
+                    }
+                }
+                state.recent = state.operation.take();
+                state.active_request = None;
+                if outcome == super::super::store::CommitOutcome::CommittedUncertain
+                    && let Some(operation) = state.recent.as_mut()
                 {
-                    owner.handle.publish(material.policy);
+                    operation.error = Some(Failure::new("subscription_durability_uncertain"));
                 }
-                state.input_digest = Some(material.material_digest);
-                state.unavailable = None;
-                state.index_pin = material.index_pin;
-            }
-            state.content_revision = store.revision();
-            let id = candidate.work.id.clone();
-            if let Some(operation) = state.operation.as_mut().filter(|op| op.id == id) {
-                operation.status = if candidate.failures.is_empty() {
-                    "succeeded"
-                } else {
-                    "failed"
-                }
-                .into();
-                operation.error = candidate.failures.first().map(|(_, status)| Failure {
-                    code: status
-                        .last_error
-                        .clone()
-                        .unwrap_or_else(|| "subscription_download".into()),
-                    line: status.error_line,
-                });
-                operation.finished_at = Some(unix_secs());
-                if let Some(record) = candidate.records.first() {
-                    operation.sha256 = Some(record.sha256.clone());
-                    operation.rules = Some(record.rules);
-                }
-            }
-            state.recent = state.operation.take();
-            state.active_request = None;
-            if outcome == super::super::store::CommitOutcome::CommittedUncertain
-                && let Some(operation) = state.recent.as_mut()
-            {
-                operation.error = Some(Failure::new("subscription_durability_uncertain"));
-            }
-            drop(state);
-            owner.observe_store(store);
-            drop(candidate.pins);
-            Ok(())
+                drop(state);
+                owner.observe_store(store);
+                drop(candidate.pins);
+                Ok(())
+            })
         })
         .await?
     }
@@ -603,18 +600,7 @@ impl Service {
                 ..
             }) = state.active_request.clone()
         {
-            let targets: Vec<_> = state
-                .settings
-                .sources
-                .iter()
-                .filter(|source| {
-                    source_id.as_ref().map_or(
-                        state.settings.enabled
-                            && source.enabled
-                            && (!automatic || source.auto_update),
-                        |id| id == &source.id,
-                    )
-                })
+            let targets: Vec<_> = refresh_sources(&state.settings, source_id.as_deref(), automatic)
                 .map(|source| {
                     (
                         source.identity().expect("validated settings").fingerprint,
@@ -789,22 +775,20 @@ impl Service {
         let settings = self.state.lock().unwrap().settings.clone();
         let owner = self.clone();
         let missing = tokio::task::spawn_blocking(move || {
-            let locked = owner.store.lock().unwrap();
-            let store = locked
-                .as_ref()
-                .context(Failure::new("subscription_storage_unavailable"))?;
-            let mut missing = Vec::new();
-            for source in settings.effective() {
-                let fp = source.identity()?.fingerprint;
-                if store.record(&fp).is_some() {
-                    store
-                        .verified_content(&fp)
-                        .map_err(|_| Failure::new("subscription_material_missing"))?;
-                } else {
-                    missing.push(source.clone());
+            owner.with_store(|store| {
+                let mut missing = Vec::new();
+                for source in settings.effective() {
+                    let fp = source.identity()?.fingerprint;
+                    if store.record(&fp).is_some() {
+                        store
+                            .verified_content(&fp)
+                            .map_err(|_| Failure::new("subscription_material_missing"))?;
+                    } else {
+                        missing.push(source.clone());
+                    }
                 }
-            }
-            Ok::<_, anyhow::Error>(missing)
+                Ok(missing)
+            })
         })
         .await??;
         if !missing.is_empty() {
@@ -839,29 +823,7 @@ impl Service {
                     records.push(record);
                     pins.push(pin);
                 }
-                let owner = self.clone();
-                let local = work.local.clone();
-                let settings = work.settings.clone();
-                let replacements = records.clone();
-                let lease = work.lease.clone();
-                let deadline = work.deadline;
-                let material = tokio::task::spawn_blocking(move || {
-                    let _lease = lease;
-                    let mut locked = owner.store.lock().unwrap();
-                    let store = locked
-                        .as_mut()
-                        .context(Failure::new("subscription_storage_unavailable"))?;
-                    material::compile(
-                        store,
-                        &settings,
-                        &local,
-                        &replacements,
-                        owner.live_bytes(&local),
-                        true,
-                        || check_work(&owner, deadline),
-                    )
-                })
-                .await??;
+                let material = self.compile_work_material(&work, records.clone()).await?;
                 self.commit(WorkCandidate {
                     work,
                     records,

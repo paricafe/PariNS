@@ -6,7 +6,6 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::Semaphore,
-    task::JoinSet,
     time::timeout,
 };
 
@@ -84,43 +83,21 @@ pub async fn serve(listener: TcpListener, ingress: Ingress) -> Result<()> {
         "admin listener must bind a loopback address"
     );
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let mut stop = ingress.stop.clone();
-    let mut tasks = JoinSet::new();
-    let mut accepting = crate::transport::accept::Acceptor::new(&listener);
-    let outcome = loop {
-        if *stop.borrow() {
-            break Ok(());
-        }
-        tokio::select! {
-            _ = stop.changed() => break Ok(()),
-            Some(result) = tasks.join_next(), if !tasks.is_empty() => ingress.settle("admin", result),
-            accepted = accepting.accept() => {
-                let (stream, _) = match accepted {
-                    Ok(accepted) => accepted,
-                    Err(error) => break Err(error.into()),
-                };
-                let Ok(permit) = connections.clone().try_acquire_owned() else {
-                    continue
-                };
-                let ingress = ingress.clone();
-                tasks.spawn(async move {
+    ingress
+        .serve_tcp(
+            listener,
+            "admin",
+            None,
+            |_, _| connections.clone().try_acquire_owned().ok(),
+            |ing, stream, _, permit| {
+                let ing = ing.clone();
+                async move {
                     let _permit = permit;
-                    let _ = connection(stream, ingress).await;
-                });
-            }
-        }
-    };
-    drop(listener);
-    if timeout(ingress.shutdown_grace, async {
-        while tasks.join_next().await.is_some() {}
-    })
-    .await
-    .is_err()
-    {
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
-    }
-    outcome
+                    let _ = connection(stream, ing).await;
+                }
+            },
+        )
+        .await
 }
 
 async fn connection(mut stream: TcpStream, mut ingress: Ingress) -> Result<()> {

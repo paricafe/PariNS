@@ -154,10 +154,7 @@ impl Limiter {
     }
 
     fn source(&self, peer: IpAddr) -> IpNet {
-        let peer = match peer {
-            IpAddr::V6(address) => address.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(peer),
-            _ => peer,
-        };
+        let peer = peer.to_canonical();
         let prefix = if peer.is_ipv4() {
             self.settings.ipv4_prefix
         } else {

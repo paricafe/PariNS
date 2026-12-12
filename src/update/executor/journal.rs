@@ -173,6 +173,13 @@ impl Journal {
             self.finish(Phase::Failed, Some("superseded_by_installation"));
         }
     }
+    pub fn is_idle(&self) -> bool {
+        self.installation_pending.is_none()
+            && self
+                .operation
+                .as_ref()
+                .is_none_or(|o| o.status.phase.terminal())
+    }
     pub fn commit(&mut self) -> Result<()> {
         let op = self
             .operation
@@ -260,11 +267,7 @@ impl Readiness {
                 self.since = None;
                 return false;
             }
-            Some((seq, at)) if h.sample_seq == seq => {
-                if now.saturating_sub(at) > 3000 {
-                    self.since = None;
-                }
-            }
+            Some((seq, _)) if h.sample_seq == seq => {}
             _ => {
                 self.last = Some((h.sample_seq, now));
                 self.since.get_or_insert(now);

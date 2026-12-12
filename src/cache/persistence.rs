@@ -149,7 +149,10 @@ impl Record {
                 .set_max_payload(MAX_UDP_PAYLOAD);
             query.edns = Some(edns);
         }
-        ensure!(Key::of(&query).is_some(), "ineligible snapshot key");
+        ensure!(
+            StackKey::of_query(&query).is_some(),
+            "ineligible snapshot key"
+        );
         ensure!(
             self.wire.len() <= protocol::MAX_MESSAGE.div_ceil(3) * 4,
             "snapshot wire too large"
@@ -220,12 +223,12 @@ impl Cache {
         let mut hash = Sha256::new();
         let mut entries: Vec<_> = Vec::new();
         for shard in &self.shards {
-            let shard = shard.lock().expect("cache shard poisoned");
+            let shard = shard.read();
             entries.extend(
                 shard
                     .partitions
                     .iter()
-                    .flat_map(|p| p.lru.iter().map(|(_, e)| Arc::clone(e)))
+                    .flat_map(|p| p.iter().map(|(_, e)| Arc::clone(e)))
                     .filter(|e| e.failure.is_none()),
             );
         }
@@ -240,7 +243,7 @@ impl Cache {
             }
             let age = now.saturating_duration_since(entry.inserted);
             let remaining = entry
-                .lifetime
+                .lifetime()
                 .saturating_sub(age)
                 .as_secs()
                 .min(u64::from(u32::MAX)) as u32;
@@ -256,13 +259,13 @@ impl Cache {
             age_records(&mut response, elapsed);
             let record = Record {
                 key: SavedKey {
-                    name: STANDARD.encode(entry.key.name.to_bytes()?),
-                    kind: entry.key.kind.into(),
-                    class: entry.key.class.into(),
-                    dnssec_ok: entry.key.dnssec_ok,
-                    checking_disabled: entry.key.checking_disabled,
-                    recursion_desired: entry.key.recursion_desired,
-                    edns: entry.key.edns,
+                    name: STANDARD.encode(entry.key.name().to_bytes()?),
+                    kind: entry.key.kind().into(),
+                    class: entry.key.class().into(),
+                    dnssec_ok: entry.key.dnssec_ok(),
+                    checking_disabled: entry.key.checking_disabled(),
+                    recursion_desired: entry.key.recursion_desired(),
+                    edns: entry.key.edns(),
                 },
                 scope: entry.scope.into(),
                 remaining_secs: remaining,
@@ -401,15 +404,14 @@ impl Cache {
     }
 
     fn unload(&self, floor: u64) {
-        for shard in &self.shards {
-            let mut shard = shard.lock().expect("cache shard poisoned");
+        for shard_lock in &self.shards {
+            let mut shard = shard_lock.write();
             let loaded: Vec<_> = shard
                 .partitions
                 .iter()
                 .enumerate()
                 .flat_map(|(part, p)| {
-                    p.lru
-                        .iter()
+                    p.iter()
                         .filter_map(move |(&id, _)| (id > floor).then_some((part, id)))
                 })
                 .collect();

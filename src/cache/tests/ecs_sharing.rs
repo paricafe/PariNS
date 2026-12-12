@@ -517,7 +517,7 @@ fn classification_table_is_bounded_lru_and_inspection_is_read_only() {
     assert_eq!(state(&cache, &names[0], now), Value::Null);
     assert_eq!(state(&cache, &names[1], now), "observing");
     assert_eq!(state(&cache, &names[1024], now), "observing");
-    assert_eq!(cache.shards[0].lock().unwrap().sharing.len(), 1024);
+    assert_eq!(cache.shards[0].read().sharing.len(), 1024);
 }
 
 #[test]

@@ -1,10 +1,12 @@
 //! Bounded DNS cache with global recency and separate positive and negative budgets.
 
 use std::{
-    collections::{BTreeMap, HashMap, hash_map::RandomState},
+    borrow::Borrow,
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap, HashMap, hash_map::RandomState},
     hash::BuildHasher,
     sync::{
-        Arc, Mutex,
+        Arc, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -18,7 +20,6 @@ use hickory_proto::{
         rdata::opt::{ClientSubnet, EdnsCode},
     },
 };
-use lru::LruCache;
 use serde_json::{Value, json};
 
 use crate::{
@@ -27,45 +28,19 @@ use crate::{
     protocol::{self, MAX_UDP_PAYLOAD},
 };
 
+mod bucket;
 mod decision;
+mod key;
 pub mod persistence;
 mod sharing;
+mod wire;
+
+use bucket::Bucket;
 pub use decision::{
     DecisionReason, LookupDecision, LookupOutcome, LookupResult, StoreDecision, StoreOutcome,
 };
 use decision::{EvictionReason, EvictionState, Evictions, PartitionSnapshot, ShardSnapshot};
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
-struct Key {
-    name: Name,
-    kind: RecordType,
-    class: DNSClass,
-    dnssec_ok: bool,
-    checking_disabled: bool,
-    recursion_desired: bool,
-    edns: bool,
-}
-
-impl Key {
-    fn of(query: &Message) -> Option<Self> {
-        let question = &query.queries[0];
-        if question.query_class() != DNSClass::IN || !plain_edns(query) {
-            return None;
-        }
-        Some(Self {
-            name: key_name(question.name()),
-            kind: question.query_type(),
-            class: question.query_class(),
-            dnssec_ok: query
-                .edns
-                .as_ref()
-                .is_some_and(|edns| edns.flags().dnssec_ok),
-            checking_disabled: query.checking_disabled,
-            recursion_desired: query.recursion_desired,
-            edns: query.edns.is_some(),
-        })
-    }
-}
+use key::{Key, StackKey};
 
 fn plain_edns(message: &Message) -> bool {
     protocol::edns_within(message, &[EdnsCode::Subnet, EdnsCode::Padding])
@@ -88,12 +63,13 @@ fn superseding_edns(message: &Message) -> bool {
 
 struct Entry {
     id: u64,
-    key: Arc<Key>,
+    key: Key,
     wire: Box<[u8]>,
+    meta: wire::WireMeta,
     scope: Scope,
     inserted: Instant,
-    lifetime: Duration,
-    retention: Duration,
+    lifetime_secs: u32,
+    retention_secs: u32,
     negative: bool,
     failure: Option<Failure>,
     prefetch: bool,
@@ -105,12 +81,19 @@ struct Entry {
 }
 
 impl Entry {
+    #[inline]
+    fn lifetime(&self) -> Duration {
+        Duration::from_secs(u64::from(self.lifetime_secs))
+    }
+
+    #[inline]
+    fn retention(&self) -> Duration {
+        Duration::from_secs(u64::from(self.retention_secs))
+    }
+
+    #[inline]
     fn settle_refresh(&self) -> bool {
-        let refreshed = self.refreshed.load(Ordering::Relaxed);
-        if refreshed {
-            self.refreshed.store(false, Ordering::Relaxed);
-        }
-        refreshed
+        self.refreshed.load(Ordering::Relaxed) && self.refreshed.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -121,7 +104,8 @@ impl Drop for Entry {
 }
 
 struct Partition {
-    lru: LruCache<u64, Arc<Entry>>,
+    entries: HashMap<u64, Arc<Entry>>,
+    heap: BinaryHeap<Reverse<(u64, u64)>>,
     charged: Arc<AtomicUsize>,
     max_entries: usize,
     max_bytes: usize,
@@ -131,7 +115,8 @@ struct Partition {
 impl Partition {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            lru: LruCache::unbounded(),
+            entries: HashMap::new(),
+            heap: BinaryHeap::new(),
             charged: Arc::new(AtomicUsize::new(0)),
             max_entries,
             max_bytes,
@@ -139,9 +124,60 @@ impl Partition {
         }
     }
 
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = (&u64, &Arc<Entry>)> {
+        self.entries.iter()
+    }
+
+    #[inline]
+    fn peek(&self, id: &u64) -> Option<&Arc<Entry>> {
+        self.entries.get(id)
+    }
+
+    #[inline]
+    fn put(&mut self, id: u64, entry: Arc<Entry>) {
+        let accessed = entry.accessed.load(Ordering::Relaxed);
+        self.heap.push(Reverse((accessed, id)));
+        self.entries.insert(id, entry);
+    }
+
+    fn pop(&mut self, id: &u64) -> Option<Arc<Entry>> {
+        let entry = self.entries.remove(id)?;
+        if self.heap.len() > self.entries.len().saturating_mul(2).saturating_add(64) {
+            self.heap.clear();
+            self.heap.extend(
+                self.entries
+                    .iter()
+                    .map(|(&id, entry)| Reverse((entry.accessed.load(Ordering::Relaxed), id))),
+            );
+        }
+        Some(entry)
+    }
+
+    fn peek_lru(&mut self) -> Option<u64> {
+        while let Some(&Reverse((recorded, id))) = self.heap.peek() {
+            let Some(entry) = self.entries.get(&id) else {
+                self.heap.pop();
+                continue;
+            };
+            let actual = entry.accessed.load(Ordering::Relaxed);
+            if actual == recorded {
+                return Some(id);
+            }
+            self.heap.pop();
+            self.heap.push(Reverse((actual, id)));
+        }
+        None
+    }
+
     fn snapshot(&self) -> PartitionSnapshot {
         PartitionSnapshot {
-            entries: self.lru.len(),
+            entries: self.entries.len(),
             max_entries: self.max_entries,
             bytes: self.charged.load(Ordering::Relaxed),
             max_bytes: self.max_bytes,
@@ -155,7 +191,7 @@ impl Partition {
         if needed == 0 {
             return true;
         }
-        for (_, entry) in self.lru.iter().rev() {
+        for entry in self.entries.values() {
             if Arc::strong_count(entry) == 2 {
                 needed = needed.saturating_sub(entry.charge);
                 if needed == 0 {
@@ -168,7 +204,20 @@ impl Partition {
 }
 
 #[derive(Default)]
-struct Counts {
+#[repr(align(128))]
+struct AtomicCounts {
+    hits: AtomicU64,
+    stale_hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+    rejections: AtomicU64,
+    shared_hits: AtomicU64,
+    revocations: AtomicU64,
+    failure_hits: AtomicU64,
+}
+
+#[derive(Default)]
+struct CountsSnapshot {
     hits: u64,
     stale_hits: u64,
     misses: u64,
@@ -179,46 +228,35 @@ struct Counts {
     failure_hits: u64,
 }
 
-struct Shard {
-    buckets: HashMap<Arc<Key>, Vec<Arc<Entry>>>,
+struct ShardState {
+    buckets: HashMap<Key, Bucket>,
     partitions: [Partition; 2],
-    counts: Counts,
     sharing: sharing::Table,
     learned: usize,
     failures: usize,
 }
 
+struct Shard {
+    state: RwLock<ShardState>,
+    counts: AtomicCounts,
+}
+
 impl Shard {
-    fn select(
-        &self,
-        key: &Key,
-        outgoing: Option<ClientSubnet>,
-        now: Instant,
-        allow_stale: bool,
-    ) -> Option<(usize, u64)> {
-        self.buckets
-            .get(key)?
-            .iter()
-            .filter_map(|entry| {
-                let age = now.saturating_duration_since(entry.inserted);
-                let fresh = age < entry.lifetime;
-                (entry.scope.matches(outgoing)
-                    && age < entry.retention
-                    && (fresh || allow_stale)
-                    && !(allow_stale && entry.failure.is_some()))
-                .then_some((
-                    (fresh, entry.scope.prefix_len()),
-                    (usize::from(entry.negative), entry.id),
-                ))
-            })
-            .max_by_key(|(rank, _)| *rank)
-            .map(|(_, id)| id)
+    #[inline]
+    fn read(&self) -> RwLockReadGuard<'_, ShardState> {
+        self.state.read().expect("cache shard poisoned")
+    }
+
+    #[inline]
+    fn write(&self) -> RwLockWriteGuard<'_, ShardState> {
+        self.state.write().expect("cache shard poisoned")
     }
 }
 
 struct Rule {
-    name: Name,
+    name_wire: Box<[u8]>,
     qtype: Option<RecordType>,
+    suffix: bool,
     index: usize,
 }
 
@@ -245,6 +283,11 @@ pub struct Hit {
     pub refresh: bool,
     pub authentic: bool,
     pub failure: Option<Failure>,
+    pub has_cname: bool,
+}
+
+pub(crate) struct WireHit {
+    pub rcode: u8,
 }
 
 #[repr(align(128))]
@@ -253,7 +296,7 @@ struct CacheClock(AtomicU64);
 pub struct Cache {
     identity: u128,
     config: CacheConfig,
-    shards: Vec<Mutex<Shard>>,
+    shards: Vec<Shard>,
     hasher: RandomState,
     rules: Vec<Rule>,
     clock: CacheClock,
@@ -293,43 +336,53 @@ impl Cache {
         let count = count.max(1);
         let portion = |total: usize, i: usize| total / count + usize::from(i < total % count);
         let shards = (0..count)
-            .map(|i| {
-                Mutex::new(Shard {
+            .map(|i| Shard {
+                state: RwLock::new(ShardState {
                     buckets: HashMap::new(),
                     partitions: [
                         Partition::new(portion(positive_entries, i), portion(positive_bytes, i)),
                         Partition::new(portion(negative_entries, i), portion(negative_bytes, i)),
                     ],
-                    counts: Counts::default(),
                     sharing: sharing::Table::new(sharing::capacity(config.max_entries, count)),
                     learned: 0,
                     failures: 0,
-                })
+                }),
+                counts: AtomicCounts::default(),
             })
             .collect();
-        let mut rules: Vec<_> = config
+        let mut parsed_rules: Vec<_> = config
             .rules
             .iter()
             .enumerate()
-            .map(|(index, rule)| Rule {
-                name: Name::from_ascii(&rule.name)
+            .map(|(index, rule)| {
+                let name = Name::from_ascii(&rule.name)
                     .expect("validated cache rule name")
-                    .to_lowercase(),
-                qtype: rule
-                    .qtype
-                    .as_ref()
-                    .map(|q| q.parse().expect("validated cache rule qtype")),
-                index,
+                    .to_lowercase();
+                let mut wire_buf = [0u8; 255];
+                let wire_len = key::encode_name_wire(&name, &mut wire_buf);
+                (
+                    name,
+                    Rule {
+                        name_wire: Box::from(&wire_buf[..wire_len]),
+                        qtype: rule
+                            .qtype
+                            .as_ref()
+                            .map(|q| q.parse().expect("validated cache rule qtype")),
+                        suffix: rule.suffix,
+                        index,
+                    },
+                )
             })
             .collect();
-        rules.sort_by_key(|r| {
+        parsed_rules.sort_by_key(|(name, r)| {
             (
-                config.rules[r.index].suffix,
-                std::cmp::Reverse(r.name.iter().count()),
+                r.suffix,
+                std::cmp::Reverse(name.iter().count()),
                 r.qtype.is_none(),
                 r.index,
             )
         });
+        let rules = parsed_rules.into_iter().map(|(_, rule)| rule).collect();
         Self {
             identity: rand::random(),
             config,
@@ -348,6 +401,7 @@ impl Cache {
     pub fn config(&self) -> &CacheConfig {
         &self.config
     }
+
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
     }
@@ -360,52 +414,73 @@ impl Cache {
         format!("{:032x}:{epoch}", self.identity)
     }
 
-    fn shard(&self, key: &Key) -> usize {
-        self.hasher.hash_one(key) as usize % self.shards.len()
+    #[inline]
+    fn shard_bytes(&self, key_bytes: &[u8]) -> usize {
+        self.hasher.hash_one(key_bytes) as usize % self.shards.len()
     }
 
-    fn remove(&self, shard: &mut Shard, part: usize, id: u64) {
-        if let Some(entry) = shard.partitions[part].lru.pop(&id) {
+    #[inline]
+    fn shard(&self, key: &Key) -> usize {
+        self.shard_bytes(key.borrow())
+    }
+
+    #[inline]
+    fn touch_entry(&self, entry: &Entry) {
+        let clock = self.clock.0.load(Ordering::Relaxed);
+        if entry.accessed.load(Ordering::Relaxed) < clock {
+            let next = self.clock.0.fetch_add(1, Ordering::Relaxed) + 1;
+            entry.accessed.fetch_max(next, Ordering::Relaxed);
+        }
+    }
+
+    fn remove(&self, shard: &mut ShardState, part: usize, id: u64) {
+        if let Some(entry) = shard.partitions[part].pop(&id) {
             if entry.settle_refresh() {
                 self.refresh_unused.fetch_add(1, Ordering::Relaxed);
             }
             shard.learned -= usize::from(matches!(entry.scope, Scope::Learned { .. }));
             shard.failures -= usize::from(entry.failure.is_some());
-            let empty = if let Some(ids) = shard.buckets.get_mut(&entry.key) {
-                ids.retain(|entry| entry.id != id);
-                ids.is_empty()
-            } else {
-                false
-            };
+            let empty = shard
+                .buckets
+                .get_mut(&entry.key)
+                .is_some_and(|bucket| bucket.remove_by_id(id));
             if empty {
                 shard.buckets.remove(&entry.key);
             }
         }
     }
 
-    fn evict(&self, shard: &mut Shard, part: usize, id: u64, now: Instant, reason: EvictionReason) {
+    fn evict(
+        &self,
+        shard_lock: &Shard,
+        shard: &mut ShardState,
+        part: usize,
+        id: u64,
+        now: Instant,
+        reason: EvictionReason,
+    ) {
         let partition = &mut shard.partitions[part];
-        let entry = partition.lru.peek(&id).expect("admission eviction target");
+        let entry = partition.peek(&id).expect("admission eviction target");
         let age = now.saturating_duration_since(entry.inserted);
-        let state = if age < entry.lifetime {
+        let state = if age < entry.lifetime() {
             EvictionState::Fresh
-        } else if age < entry.retention {
+        } else if age < entry.retention() {
             EvictionState::Retained
         } else {
             EvictionState::Expired
         };
         partition.evictions.record(reason, state);
-        shard.counts.evictions += 1;
+        shard_lock.counts.evictions.fetch_add(1, Ordering::Relaxed);
         self.remove(shard, part, id);
     }
 
-    fn prune(&self, shard: &mut Shard, key: &Key, now: Instant) {
+    fn prune(&self, shard: &mut ShardState, key: &[u8], now: Instant) {
         let expired: Vec<_> = shard
             .buckets
             .get(key)
             .into_iter()
-            .flatten()
-            .filter(|e| now.saturating_duration_since(e.inserted) >= e.retention)
+            .flat_map(|bucket| bucket.entries.iter())
+            .filter(|e| now.saturating_duration_since(e.inserted) >= e.retention())
             .map(|e| (usize::from(e.negative), e.id))
             .collect();
         for (part, id) in expired {
@@ -413,12 +488,25 @@ impl Cache {
         }
     }
 
-    fn policy(&self, key: &Key, name: &Name) -> Policy {
+    #[inline]
+    fn default_policy(&self) -> Policy {
+        Policy {
+            rule_index: None,
+            bypass: !self.config.enabled,
+            max_ttl_secs: self.config.max_ttl_secs,
+            negative_ttl_cap_secs: self.config.negative_ttl_cap_secs,
+            prefetch: self.config.prefetch.enabled,
+            stale: self.config.stale.enabled,
+        }
+    }
+
+    fn policy_wire(&self, name_wire: &[u8], kind: RecordType) -> Policy {
+        if self.rules.is_empty() {
+            return self.default_policy();
+        }
         let matched = self.rules.iter().find(|r| {
-            r.qtype.is_none_or(|kind| kind == key.kind)
-                && r.name.zone_of(name)
-                && (self.config.rules[r.index].suffix
-                    || r.name.iter().count() == name.iter().count())
+            r.qtype.is_none_or(|rule_kind| rule_kind == kind)
+                && wire_matches_rule(name_wire, &r.name_wire, r.suffix)
         });
         let rule = matched.map(|r| &self.config.rules[r.index]);
         Policy {
@@ -471,14 +559,14 @@ impl Cache {
             .iter()
             .enumerate()
             .map(|(index, shard)| {
-                let shard = shard.lock().expect("cache shard poisoned");
-                hits += shard.counts.shared_hits;
-                entries += shard.learned;
-                revocations += shard.counts.revocations;
+                let state = shard.read();
+                hits += shard.counts.shared_hits.load(Ordering::Relaxed);
+                entries += state.learned;
+                revocations += shard.counts.revocations.load(Ordering::Relaxed);
                 ShardSnapshot {
                     shard: index,
-                    positive: shard.partitions[0].snapshot(),
-                    negative: shard.partitions[1].snapshot(),
+                    positive: state.partitions[0].snapshot(),
+                    negative: state.partitions[1].snapshot(),
                 }
             })
             .collect();
@@ -527,6 +615,97 @@ impl Cache {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lookup_wire(
+        &self,
+        qname_wire: &[u8],
+        qtype: u16,
+        qclass: u16,
+        edns: bool,
+        dnssec_ok: bool,
+        cd: bool,
+        rd: bool,
+        query_id: u16,
+        query_ad: bool,
+        outgoing: Option<ClientSubnet>,
+        now: Instant,
+        encrypted: bool,
+        padding_requested: bool,
+        udp_limit: usize,
+        policy_has_rules: bool,
+        authenticates: bool,
+        out: &mut Vec<u8>,
+    ) -> Option<WireHit> {
+        if !self.config.enabled {
+            return None;
+        }
+        let stack_key = StackKey::of_wire(qname_wire, qtype, qclass, edns, dnssec_ok, cd, rd)?;
+        let policy = self.policy_wire(stack_key.name_wire(), RecordType::from(qtype));
+        if policy.bypass {
+            return None;
+        }
+        let key_slice = stack_key.as_slice();
+        let shard = &self.shards[self.shard_bytes(key_slice)];
+        let state = shard.read();
+        let entry = state
+            .buckets
+            .get(key_slice)
+            .and_then(|bucket| bucket.select(outgoing, now, false))?;
+        if entry.failure.is_some() || (policy_has_rules && entry.meta.has_cname()) {
+            return None;
+        }
+        let age = now.saturating_duration_since(entry.inserted);
+        let lifetime = entry.lifetime();
+        if age >= lifetime {
+            return None;
+        }
+        let hits = entry.hits.load(Ordering::Relaxed) + 1;
+        let refresh = !entry.negative
+            && entry.prefetch
+            && hits >= self.config.prefetch.min_hits
+            && lifetime.saturating_sub(age).as_millis() * 100
+                <= lifetime.as_millis() * u128::from(self.config.prefetch.remaining_percent);
+        if refresh {
+            return None;
+        }
+        let elapsed = age.as_secs().min(u64::from(u32::MAX)) as u32;
+        let authentic = authenticates && entry.meta.stored_ad() && (query_ad || dnssec_ok);
+        if !wire::patch_wire_reply(
+            &entry.wire,
+            &entry.meta,
+            query_id,
+            rd,
+            cd,
+            qname_wire,
+            elapsed,
+            authentic,
+            edns,
+            dnssec_ok,
+            encrypted,
+            padding_requested,
+            udp_limit,
+            out,
+        ) {
+            return None;
+        }
+        entry.hits.fetch_add(1, Ordering::Relaxed);
+        self.touch_entry(entry);
+        shard.counts.hits.fetch_add(1, Ordering::Relaxed);
+        if entry.settle_refresh() {
+            self.refresh_useful.fetch_add(1, Ordering::Relaxed);
+        }
+        if matches!(entry.scope, Scope::Learned { .. }) {
+            shard.counts.shared_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        self.diagnostics.lookup(LookupDecision {
+            outcome: LookupOutcome::Fresh,
+            reason: None,
+        });
+        Some(WireHit {
+            rcode: out[3] & 0x0f,
+        })
+    }
+
     fn lookup_inner(
         &self,
         query: &Message,
@@ -535,13 +714,16 @@ impl Cache {
         allow_stale: bool,
         lookup: Lookup,
     ) -> LookupResult {
-        let Some(key) = Key::of(query) else {
+        let Some(stack_key) = StackKey::of_query(query) else {
             if lookup == Lookup::Observe && !allow_stale {
                 self.bypasses.fetch_add(1, Ordering::Relaxed);
             }
             return LookupResult::empty(LookupOutcome::Bypass, Some(query_rejection(query)));
         };
-        if self.policy(&key, query.queries[0].name()).bypass {
+        if self
+            .policy_wire(stack_key.name_wire(), query.queries[0].query_type())
+            .bypass
+        {
             if lookup == Lookup::Observe && !allow_stale {
                 self.bypasses.fetch_add(1, Ordering::Relaxed);
             }
@@ -554,45 +736,62 @@ impl Cache {
                 Some(DecisionReason::PolicyDisabled),
             );
         }
+        let key_slice = stack_key.as_slice();
+        let shard = &self.shards[self.shard_bytes(key_slice)];
         let entry = {
-            let mut shard = self.shards[self.shard(&key)]
-                .lock()
-                .expect("cache shard poisoned");
-            let Some((part, id)) = shard.select(&key, outgoing, now, allow_stale) else {
-                if lookup == Lookup::Observe {
-                    self.prune(&mut shard, &key, now);
-                    if !allow_stale {
-                        shard.counts.misses += 1;
+            let state = shard.read();
+            let hit = state
+                .buckets
+                .get(key_slice)
+                .and_then(|bucket| bucket.select(outgoing, now, allow_stale));
+            match hit {
+                Some(entry) => {
+                    let entry = Arc::clone(entry);
+                    if lookup != Lookup::Peek {
+                        self.touch_entry(&entry);
+                        let fresh =
+                            now.saturating_duration_since(entry.inserted) < entry.lifetime();
+                        if fresh {
+                            shard.counts.hits.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            shard.counts.stale_hits.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if entry.settle_refresh() {
+                            if fresh {
+                                self.refresh_useful.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                self.refresh_unused.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        if matches!(entry.scope, Scope::Learned { .. }) {
+                            shard.counts.shared_hits.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if entry.failure.is_some() {
+                            shard.counts.failure_hits.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
+                    entry
                 }
-                return LookupResult::empty(LookupOutcome::Miss, None);
-            };
-            if lookup != Lookup::Peek {
-                let clock = self.clock.0.fetch_add(1, Ordering::Relaxed) + 1;
-                let entry = Arc::clone(shard.partitions[part].lru.get(&id).unwrap());
-                entry.accessed.store(clock, Ordering::Relaxed);
-                let fresh = now.saturating_duration_since(entry.inserted) < entry.lifetime;
-                if fresh {
-                    shard.counts.hits += 1;
-                } else {
-                    shard.counts.stale_hits += 1;
-                }
-                if entry.settle_refresh() {
-                    if fresh {
-                        self.refresh_useful.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        self.refresh_unused.fetch_add(1, Ordering::Relaxed);
+                None => {
+                    let needs_prune = lookup == Lookup::Observe
+                        && state
+                            .buckets
+                            .get(key_slice)
+                            .is_some_and(|bucket| bucket.has_expired(now));
+                    drop(state);
+                    if needs_prune {
+                        let mut state = shard.write();
+                        self.prune(&mut state, key_slice, now);
                     }
+                    if lookup == Lookup::Observe && !allow_stale {
+                        shard.counts.misses.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return LookupResult::empty(LookupOutcome::Miss, None);
                 }
-                shard.counts.shared_hits += u64::from(matches!(entry.scope, Scope::Learned { .. }));
-                shard.counts.failure_hits += u64::from(entry.failure.is_some());
-                entry
-            } else {
-                Arc::clone(shard.partitions[part].lru.peek(&id).unwrap())
             }
         };
         let age = now.saturating_duration_since(entry.inserted);
-        let stale = age >= entry.lifetime;
+        let stale = age >= entry.lifetime();
         let hits = if lookup != Lookup::Peek {
             entry.hits.fetch_add(1, Ordering::Relaxed) + 1
         } else {
@@ -602,30 +801,47 @@ impl Cache {
             && !entry.negative
             && entry.prefetch
             && hits >= self.config.prefetch.min_hits
-            && entry.lifetime.saturating_sub(age).as_millis() * 100
-                <= entry.lifetime.as_millis() * u128::from(self.config.prefetch.remaining_percent);
+            && entry.lifetime().saturating_sub(age).as_millis() * 100
+                <= entry.lifetime().as_millis()
+                    * u128::from(self.config.prefetch.remaining_percent);
         let elapsed = age.as_secs().min(u64::from(u32::MAX)) as u32;
-        let Ok(mut message) = protocol::decode(&entry.wire) else {
-            return LookupResult::empty(
-                LookupOutcome::Bypass,
-                Some(DecisionReason::UncacheableResponse),
-            );
+        let (mut message, authentic) = match wire::build_fast_message(
+            &entry.wire,
+            &entry.meta,
+            query,
+            elapsed,
+            stale,
+            self.config.stale.reply_ttl_secs,
+        ) {
+            Some(mut message) => {
+                let authentic = std::mem::take(&mut message.metadata.authentic_data) && !stale;
+                (message, authentic)
+            }
+            None => {
+                let Ok(mut message) = protocol::decode(&entry.wire) else {
+                    return LookupResult::empty(
+                        LookupOutcome::Bypass,
+                        Some(DecisionReason::UncacheableResponse),
+                    );
+                };
+                for rr in message
+                    .answers
+                    .iter_mut()
+                    .chain(&mut message.authorities)
+                    .chain(&mut message.additionals)
+                {
+                    rr.ttl = if stale {
+                        self.config.stale.reply_ttl_secs
+                    } else {
+                        rr.ttl.saturating_sub(elapsed)
+                    };
+                }
+                message.metadata.id = query.id;
+                let authentic = std::mem::take(&mut message.metadata.authentic_data) && !stale;
+                message.queries = query.queries.clone();
+                (message, authentic)
+            }
         };
-        for rr in message
-            .answers
-            .iter_mut()
-            .chain(&mut message.authorities)
-            .chain(&mut message.additionals)
-        {
-            rr.ttl = if stale {
-                self.config.stale.reply_ttl_secs
-            } else {
-                rr.ttl.saturating_sub(elapsed)
-            };
-        }
-        message.metadata.id = query.id;
-        let authentic = std::mem::take(&mut message.metadata.authentic_data) && !stale;
-        message.queries = query.queries.clone();
         if let Some(mut response_edns) = protocol::reply_edns(query) {
             if entry.failure.is_some() {
                 for option in protocol::extended_errors(&message) {
@@ -644,6 +860,7 @@ impl Cache {
                 refresh,
                 authentic,
                 failure: entry.failure,
+                has_cname: entry.meta.has_cname(),
             }),
             decision: LookupDecision {
                 outcome: if stale {
@@ -723,10 +940,10 @@ impl Cache {
         };
         let restoring = restore.is_some();
         let narrower = matches!(origin, Origin::Narrower);
-        let Some(key) = Key::of(query) else {
+        let Some(stack_key) = StackKey::of_query(query) else {
             return StoreDecision::skipped(query_rejection(query));
         };
-        let policy = self.policy(&key, query.queries[0].name());
+        let policy = self.policy_wire(stack_key.name_wire(), query.queries[0].query_type());
         if policy.bypass {
             return StoreDecision::skipped(DecisionReason::PolicyDisabled);
         }
@@ -752,7 +969,10 @@ impl Cache {
                 }
                 stored
                     .to_vec()
-                    .map(|wire| (wire, lifetime, negative))
+                    .map(|wire| {
+                        let meta = wire::parse_wire_layout(&wire, &stored, query);
+                        (wire, meta, lifetime, negative)
+                    })
                     .map_err(|_| DecisionReason::UncacheableResponse)
             })
         };
@@ -766,14 +986,17 @@ impl Cache {
         let fingerprint = (learning && !narrower && matches!(scope, Scope::ExactSource(_)))
             .then(|| sharing::fingerprint(&query.queries[0], response))
             .flatten();
-        let mut shard = self.shards[self.shard(&key)]
-            .lock()
-            .expect("cache shard poisoned");
+        let key = stack_key.to_key();
+        let shard_lock = &self.shards[self.shard(&key)];
+        let mut shard = shard_lock.write();
         if epoch != self.epoch() {
-            shard.counts.rejections += u64::from(!restoring);
+            shard_lock
+                .counts
+                .rejections
+                .fetch_add(u64::from(!restoring), Ordering::Relaxed);
             return StoreDecision::skipped(DecisionReason::EpochChanged);
         }
-        self.prune(&mut shard, &key, now);
+        self.prune(&mut shard, key.borrow(), now);
         let mut revoked = false;
         let scope = if let Some(ipv4) = explicit_family {
             revoked = shard
@@ -784,7 +1007,7 @@ impl Cache {
             let lifetime = prepared
                 .as_ref()
                 .ok()
-                .map(|(_, lifetime, _)| Duration::from_secs(u64::from(*lifetime)));
+                .map(|(_, _, lifetime, _)| Duration::from_secs(u64::from(*lifetime)));
             let observation = shard.sharing.observe(
                 &key,
                 scope,
@@ -799,16 +1022,17 @@ impl Cache {
             scope
         };
         if restoring {
-            let Ok((wire, _, negative)) = &prepared else {
+            let Ok((wire, _, _, negative)) = &prepared else {
                 return StoreDecision::skipped(*prepared.as_ref().unwrap_err());
             };
             let charge = charge(wire, &key);
             let p = &shard.partitions[usize::from(*negative)];
-            if p.lru.len() >= p.max_entries
+            if p.len() >= p.max_entries
                 || p.charged.load(Ordering::Relaxed).saturating_add(charge) > p.max_bytes
-                || shard.buckets.get(&key).is_some_and(|entries| {
-                    entries.len() >= self.config.max_variants
-                        || entries
+                || shard.buckets.get(&key).is_some_and(|bucket| {
+                    bucket.entries.len() >= self.config.max_variants
+                        || bucket
+                            .entries
                             .iter()
                             .any(|entry| scopes_overlap(entry.scope, scope))
                 })
@@ -820,7 +1044,7 @@ impl Cache {
             .buckets
             .get(&key)
             .into_iter()
-            .flatten()
+            .flat_map(|bucket| bucket.entries.iter())
             .filter(|e| scopes_overlap(e.scope, scope))
             .map(|e| (usize::from(e.negative), e.id, e.scope))
             .collect();
@@ -829,25 +1053,32 @@ impl Cache {
             revoked |= explicit_family.is_some() && matches!(old_scope, Scope::Learned { .. });
             self.remove(&mut shard, p, id);
         }
-        shard.counts.revocations += u64::from(revoked);
-        let (wire, lifetime, negative) = match prepared {
+        if revoked {
+            shard_lock
+                .counts
+                .revocations
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let (wire, meta, lifetime_secs, negative) = match prepared {
             Ok(prepared) => prepared,
             Err(reason) => return StoreDecision::rejected(reason, superseded),
         };
-        let lifetime = Duration::from_secs(u64::from(lifetime));
-        let retention = if policy.stale && !negative {
-            lifetime + Duration::from_secs(self.config.stale.retention_secs)
+        let retention_secs = if policy.stale && !negative {
+            lifetime_secs
+                .saturating_add(u32::try_from(self.config.stale.retention_secs).unwrap_or(u32::MAX))
         } else {
-            lifetime
+            lifetime_secs
         };
         self.place(
+            shard_lock,
             &mut shard,
             key,
             Stored {
                 wire,
+                meta,
                 scope,
-                lifetime,
-                retention,
+                lifetime_secs,
+                retention_secs,
                 negative,
                 failure: None,
                 prefetch: policy.prefetch,
@@ -882,14 +1113,14 @@ impl Cache {
         epoch: u64,
         failure: Failure,
     ) -> StoreDecision {
-        let Some(key) = Key::of(query) else {
+        let Some(stack_key) = StackKey::of_query(query) else {
             return StoreDecision::skipped(query_rejection(query));
         };
-        let policy = self.policy(&key, query.queries[0].name());
+        let policy = self.policy_wire(stack_key.name_wire(), query.queries[0].query_type());
         if policy.bypass {
             return StoreDecision::skipped(DecisionReason::PolicyDisabled);
         }
-        let lifetime = self
+        let lifetime_secs = self
             .config
             .servfail_ttl_secs
             .min(policy.negative_ttl_cap_secs);
@@ -897,7 +1128,7 @@ impl Cache {
             || response.truncation
             || response.signature.is_some()
             || !superseding_edns(response)
-            || lifetime == 0
+            || lifetime_secs == 0
         {
             return StoreDecision::skipped(DecisionReason::UncacheableResponse);
         }
@@ -916,25 +1147,26 @@ impl Cache {
         let Ok(wire) = stored.to_vec() else {
             return StoreDecision::skipped(DecisionReason::UncacheableResponse);
         };
-        let mut shard = self.shards[self.shard(&key)]
-            .lock()
-            .expect("cache shard poisoned");
+        let meta = wire::parse_wire_layout(&wire, &stored, query);
+        let key = stack_key.to_key();
+        let shard_lock = &self.shards[self.shard(&key)];
+        let mut shard = shard_lock.write();
         if epoch != self.epoch() {
-            shard.counts.rejections += 1;
+            shard_lock.counts.rejections.fetch_add(1, Ordering::Relaxed);
             return StoreDecision::skipped(DecisionReason::EpochChanged);
         }
-        self.prune(&mut shard, &key, now);
+        self.prune(&mut shard, key.borrow(), now);
         let overlapping = || {
             shard
                 .buckets
                 .get(&key)
                 .into_iter()
-                .flatten()
+                .flat_map(|bucket| bucket.entries.iter())
                 .filter(|e| scopes_overlap(e.scope, scope))
         };
-        if overlapping()
-            .any(|e| e.failure.is_none() && now.saturating_duration_since(e.inserted) < e.lifetime)
-        {
+        if overlapping().any(|e| {
+            e.failure.is_none() && now.saturating_duration_since(e.inserted) < e.lifetime()
+        }) {
             return StoreDecision::skipped(DecisionReason::UncacheableResponse);
         }
         let replaced: Vec<_> = overlapping()
@@ -945,15 +1177,16 @@ impl Cache {
         for id in replaced {
             self.remove(&mut shard, 1, id);
         }
-        let lifetime = Duration::from_secs(u64::from(lifetime));
         self.place(
+            shard_lock,
             &mut shard,
             key,
             Stored {
                 wire,
+                meta,
                 scope,
-                lifetime,
-                retention: lifetime,
+                lifetime_secs,
+                retention_secs: lifetime_secs,
                 negative: true,
                 failure: Some(failure),
                 prefetch: false,
@@ -967,7 +1200,8 @@ impl Cache {
 
     fn place(
         &self,
-        shard: &mut Shard,
+        shard_lock: &Shard,
+        shard: &mut ShardState,
         key: Key,
         stored: Stored,
         now: Instant,
@@ -975,9 +1209,10 @@ impl Cache {
     ) -> StoreDecision {
         let Stored {
             wire,
+            meta,
             scope,
-            lifetime,
-            retention,
+            lifetime_secs,
+            retention_secs,
             negative,
             failure,
             prefetch,
@@ -991,32 +1226,37 @@ impl Cache {
             || partition.max_entries == 0
             || !partition.fits_after_eviction(charge)
         {
-            shard.counts.rejections += 1;
+            shard_lock.counts.rejections.fetch_add(1, Ordering::Relaxed);
             return StoreDecision::rejected(DecisionReason::Capacity, superseded);
         }
-        if let Some(ids) = shard.buckets.get(&key)
-            && ids.len() >= self.config.max_variants
+        if let Some(bucket) = shard.buckets.get(&key)
+            && bucket.entries.len() >= self.config.max_variants
         {
-            let Some(entry) = ids
+            let Some(entry) = bucket
+                .entries
                 .iter()
                 .filter(|e| e.negative || !negative)
                 .min_by_key(|e| (!e.negative, e.accessed.load(Ordering::Relaxed)))
             else {
-                shard.counts.rejections += 1;
+                shard_lock.counts.rejections.fetch_add(1, Ordering::Relaxed);
                 return StoreDecision::rejected(DecisionReason::VariantLimit, superseded);
             };
             let (p, id) = (usize::from(entry.negative), entry.id);
-            self.evict(shard, p, id, now, EvictionReason::Variants);
+            self.evict(shard_lock, shard, p, id, now, EvictionReason::Variants);
         }
         loop {
-            let p = &shard.partitions[part];
-            let entry_limit = p.lru.len() >= p.max_entries;
-            let byte_limit = p.charged.load(Ordering::Relaxed) + charge > p.max_bytes;
+            let (entry_limit, byte_limit) = {
+                let p = &shard.partitions[part];
+                (
+                    p.len() >= p.max_entries,
+                    p.charged.load(Ordering::Relaxed) + charge > p.max_bytes,
+                )
+            };
             if !entry_limit && !byte_limit {
                 break;
             }
-            let Some((&id, _)) = p.lru.peek_lru() else {
-                shard.counts.rejections += 1;
+            let Some(id) = shard.partitions[part].peek_lru() else {
+                shard_lock.counts.rejections.fetch_add(1, Ordering::Relaxed);
                 return StoreDecision::rejected(DecisionReason::Capacity, superseded);
             };
             let reason = match (entry_limit, byte_limit) {
@@ -1024,22 +1264,22 @@ impl Cache {
                 (true, false) => EvictionReason::Entries,
                 _ => EvictionReason::Bytes,
             };
-            self.evict(shard, part, id, now, reason);
+            self.evict(shard_lock, shard, part, id, now, reason);
         }
         let id = self.clock.0.fetch_add(1, Ordering::Relaxed) + 1;
-        let key = Arc::new(key);
         let charged = Arc::clone(&shard.partitions[part].charged);
         charged.fetch_add(charge, Ordering::Relaxed);
         shard.learned += usize::from(matches!(scope, Scope::Learned { .. }));
         shard.failures += usize::from(failure.is_some());
         let entry = Arc::new(Entry {
             id,
-            key: Arc::clone(&key),
+            key: key.clone(),
             wire: wire.into_boxed_slice(),
+            meta,
             scope,
             inserted: now,
-            lifetime,
-            retention,
+            lifetime_secs,
+            retention_secs,
             negative,
             failure,
             prefetch,
@@ -1054,11 +1294,7 @@ impl Cache {
             .entry(key)
             .or_default()
             .push(Arc::clone(&entry));
-        let lru = &mut shard.partitions[part].lru;
-        lru.put(id, entry);
-        if accessed.is_some() {
-            lru.demote(&id);
-        }
+        shard.partitions[part].put(id, entry);
         StoreDecision {
             outcome: if superseded {
                 StoreOutcome::Replaced
@@ -1079,15 +1315,15 @@ impl Cache {
             for (edns, dnssec_ok) in [(false, false), (true, false), (true, true)] {
                 for checking_disabled in [false, true] {
                     for recursion_desired in [false, true] {
-                        let key = Key {
-                            name: name.clone(),
+                        let key = Key::from_parts(
+                            name,
                             kind,
-                            class: DNSClass::IN,
+                            DNSClass::IN,
                             edns,
                             dnssec_ok,
                             checking_disabled,
                             recursion_desired,
-                        };
+                        );
                         targets.entry(self.shard(&key)).or_default().push(key);
                     }
                 }
@@ -1105,10 +1341,15 @@ impl Cache {
         scope: Option<Scope>,
     ) -> usize {
         let name = name.map(key_name);
+        let target_name = name.as_ref().map(|n| {
+            let mut buf = [0u8; 255];
+            let len = key::encode_name_wire(n, &mut buf);
+            (buf, len)
+        });
         let targets = self.target_shards(name.as_ref(), kind);
         let mut shards: Vec<_> = targets
             .into_iter()
-            .map(|(i, keys)| (self.shards[i].lock().expect("cache shard poisoned"), keys))
+            .map(|(i, keys)| (self.shards[i].write(), keys))
             .collect();
         self.epoch.fetch_add(1, Ordering::AcqRel);
         let mut removed = 0;
@@ -1125,17 +1366,19 @@ impl Cache {
                 );
             };
             if keys.is_empty() {
-                for (key, entries) in &shard.buckets {
-                    if name.as_ref().is_none_or(|n| &key.name == n)
-                        && kind.is_none_or(|k| key.kind == k)
+                for (key, bucket) in &shard.buckets {
+                    if target_name
+                        .as_ref()
+                        .is_none_or(|(buf, len)| key.matches_name_wire(&buf[..*len]))
+                        && kind.is_none_or(|k| key.kind() == k)
                     {
-                        collect(entries);
+                        collect(&bucket.entries);
                     }
                 }
             } else {
                 for key in keys {
-                    if let Some(entries) = shard.buckets.get(key) {
-                        collect(entries);
+                    if let Some(bucket) = shard.buckets.get(key) {
+                        collect(&bucket.entries);
                     }
                 }
             }
@@ -1151,27 +1394,27 @@ impl Cache {
     pub fn snapshot(&self) -> Value {
         let epoch = self.epoch();
         let cache_token = self.token_at_epoch(epoch);
-        let mut counts = Counts::default();
+        let mut counts = CountsSnapshot::default();
         let (mut positive, mut negative, mut bytes, mut learned, mut failures) = (0, 0, 0, 0, 0);
         for shard in &self.shards {
-            let shard = shard.lock().expect("cache shard poisoned");
-            positive += shard.partitions[0].lru.len();
-            negative += shard.partitions[1].lru.len();
-            bytes += shard
+            let state = shard.read();
+            positive += state.partitions[0].len();
+            negative += state.partitions[1].len();
+            bytes += state
                 .partitions
                 .iter()
                 .map(|p| p.charged.load(Ordering::Relaxed))
                 .sum::<usize>();
-            counts.hits += shard.counts.hits;
-            counts.stale_hits += shard.counts.stale_hits;
-            counts.misses += shard.counts.misses;
-            counts.evictions += shard.counts.evictions;
-            counts.rejections += shard.counts.rejections;
-            counts.shared_hits += shard.counts.shared_hits;
-            counts.revocations += shard.counts.revocations;
-            counts.failure_hits += shard.counts.failure_hits;
-            learned += shard.learned;
-            failures += shard.failures;
+            counts.hits += shard.counts.hits.load(Ordering::Relaxed);
+            counts.stale_hits += shard.counts.stale_hits.load(Ordering::Relaxed);
+            counts.misses += shard.counts.misses.load(Ordering::Relaxed);
+            counts.evictions += shard.counts.evictions.load(Ordering::Relaxed);
+            counts.rejections += shard.counts.rejections.load(Ordering::Relaxed);
+            counts.shared_hits += shard.counts.shared_hits.load(Ordering::Relaxed);
+            counts.revocations += shard.counts.revocations.load(Ordering::Relaxed);
+            counts.failure_hits += shard.counts.failure_hits.load(Ordering::Relaxed);
+            learned += state.learned;
+            failures += state.failures;
         }
         json!({"entries":positive+negative,"bytes":bytes,"positive_entries":positive,
             "negative_entries":negative,"hits":counts.hits,"stale_hits":counts.stale_hits,
@@ -1187,6 +1430,8 @@ impl Cache {
 
     pub fn inspect(&self, name: &Name, kind: Option<RecordType>, now: Instant) -> Value {
         let name = key_name(name);
+        let mut target_buf = [0u8; 255];
+        let target_len = key::encode_name_wire(&name, &mut target_buf);
         let mut entries = Vec::new();
         let mut truncated = false;
         let mut sharing = None;
@@ -1194,71 +1439,68 @@ impl Cache {
             if truncated && !self.config.ecs_sharing.enabled {
                 break;
             }
-            let shard = self.shards[index].lock().expect("cache shard poisoned");
+            let shard = self.shards[index].read();
             if self.config.ecs_sharing.enabled {
                 sharing = shard.sharing.states(&name, kind, now).chain(sharing).max();
             }
             if truncated {
                 continue;
             }
-            let mut append_bucket = |bucket: &Vec<Arc<Entry>>| {
+            let mut append_bucket = |bucket: &Bucket| {
                 let available = 256 - entries.len();
-                entries.extend(bucket.iter().take(available).cloned());
-                bucket.len() > available
+                entries.extend(bucket.entries.iter().take(available).cloned());
+                bucket.entries.len() > available
             };
             truncated = if kind.is_some() {
                 keys.iter()
                     .filter_map(|key| shard.buckets.get(key))
                     .any(append_bucket)
             } else {
-                shard
-                    .buckets
-                    .iter()
-                    .any(|(key, bucket)| key.name == name && append_bucket(bucket))
+                shard.buckets.iter().any(|(key, bucket)| {
+                    key.matches_name_wire(&target_buf[..target_len]) && append_bucket(bucket)
+                })
             };
         }
         let variants: Vec<_> = entries.iter().map(|e| {
             let age = now.saturating_duration_since(e.inserted);
-            json!({"name":e.key.name.to_ascii(),"qtype":e.key.kind.to_string(),
-                "dnssec_ok":e.key.dnssec_ok,"checking_disabled":e.key.checking_disabled,
-                "recursion_desired":e.key.recursion_desired,"edns":e.key.edns,
+            json!({"name":e.key.name().to_ascii(),"qtype":e.key.kind().to_string(),
+                "dnssec_ok":e.key.dnssec_ok(),"checking_disabled":e.key.checking_disabled(),
+                "recursion_desired":e.key.recursion_desired(),"edns":e.key.edns(),
                 "scope":e.scope.tag(),"negative":e.negative,"servfail":e.failure.is_some(),
-                "fresh_remaining_secs":e.lifetime.saturating_sub(age).as_secs(),
-                "retention_remaining_secs":e.retention.saturating_sub(age).as_secs(),
+                "fresh_remaining_secs":e.lifetime().saturating_sub(age).as_secs(),
+                "retention_remaining_secs":e.retention().saturating_sub(age).as_secs(),
                 "hits":e.hits.load(Ordering::Relaxed),"bytes":e.charge,
-                "state":if age < e.lifetime {"fresh"} else if age < e.retention {"stale"} else {"expired"}})
+                "state":if age < e.lifetime() {"fresh"} else if age < e.retention() {"stale"} else {"expired"}})
         }).collect();
         json!({"name":name.to_ascii(),"variants":variants,"truncated":truncated,
             "ecs_sharing":sharing})
     }
 
     pub fn explain(&self, query: &Message, outgoing: Option<ClientSubnet>, now: Instant) -> Value {
-        let Some(key) = Key::of(query) else {
+        let Some(stack_key) = StackKey::of_query(query) else {
             return json!({"eligible":false,"reason":"unsupported_query_semantics","policy":null,
                 "state":"bypass","scope":null});
         };
-        let policy = self.policy(&key, query.queries[0].name());
+        let policy = self.policy_wire(stack_key.name_wire(), query.queries[0].query_type());
         if policy.bypass {
             return json!({"eligible":false,"reason":if self.config.enabled {"rule_bypass"} else {"cache_disabled"},
                 "policy":policy,"state":"bypass","scope":null});
         }
-        let shard = self.shards[self.shard(&key)]
-            .lock()
-            .expect("cache shard poisoned");
-        let fresh = shard.select(&key, outgoing, now, false);
-        let failure =
-            fresh.and_then(|(part, id)| shard.partitions[part].lru.peek(&id).unwrap().failure);
+        let key_slice = stack_key.as_slice();
+        let shard = self.shards[self.shard_bytes(key_slice)].read();
+        let bucket = shard.buckets.get(key_slice);
+        let fresh = bucket.and_then(|bucket| bucket.select(outgoing, now, false));
+        let failure = fresh.and_then(|entry| entry.failure);
         let selected = match (fresh, failure) {
-            (Some(entry), Some(Failure::StaleFallback)) => {
-                shard.select(&key, outgoing, now, true).or(Some(entry))
-            }
+            (Some(entry), Some(Failure::StaleFallback)) => bucket
+                .and_then(|b| b.select(outgoing, now, true))
+                .or(Some(entry)),
             (Some(entry), _) => Some(entry),
-            (None, _) => shard.select(&key, outgoing, now, true),
+            (None, _) => bucket.and_then(|b| b.select(outgoing, now, true)),
         }
-        .map(|(part, id)| {
-            let e = shard.partitions[part].lru.peek(&id).unwrap();
+        .map(|e| {
             (
-                now.saturating_duration_since(e.inserted) < e.lifetime,
+                now.saturating_duration_since(e.inserted) < e.lifetime(),
                 e.scope,
                 e.failure,
             )
@@ -1274,8 +1516,27 @@ impl Cache {
     }
 }
 
+#[inline]
+fn wire_matches_rule(qname_wire: &[u8], rule_wire: &[u8], suffix: bool) -> bool {
+    if !suffix {
+        return qname_wire == rule_wire;
+    }
+    let mut pos = 0usize;
+    while pos < qname_wire.len() {
+        if &qname_wire[pos..] == rule_wire {
+            return true;
+        }
+        let len = usize::from(qname_wire[pos]);
+        if len == 0 {
+            break;
+        }
+        pos += 1 + len;
+    }
+    false
+}
+
 fn charge(wire: &[u8], key: &Key) -> usize {
-    wire.len() + key.name.len() + size_of::<Entry>() + size_of::<Key>() + 192
+    wire.len() + key.name_len() + size_of::<Entry>() + size_of::<Key>() + 192
 }
 
 fn key_name(name: &Name) -> Name {
@@ -1299,9 +1560,10 @@ fn scopes_overlap(a: Scope, b: Scope) -> bool {
 
 struct Stored {
     wire: Vec<u8>,
+    meta: wire::WireMeta,
     scope: Scope,
-    lifetime: Duration,
-    retention: Duration,
+    lifetime_secs: u32,
+    retention_secs: u32,
     negative: bool,
     failure: Option<Failure>,
     prefetch: bool,

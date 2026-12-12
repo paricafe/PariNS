@@ -177,61 +177,99 @@ impl LookupResult {
     }
 }
 
-pub(super) struct Diagnostics {
-    since_ms: u64,
+#[derive(Default)]
+#[repr(align(128))]
+struct DiagnosticStripe {
     lookup: [AtomicU64; 5],
     store: [AtomicU64; 4],
     lookup_reasons: [AtomicU64; 10],
     store_reasons: [AtomicU64; 10],
 }
 
+pub(super) struct Diagnostics {
+    since_ms: u64,
+    stripes: Box<[DiagnosticStripe; crate::striped::STRIPES]>,
+}
+
 impl Default for Diagnostics {
     fn default() -> Self {
         Self {
             since_ms: crate::clock::unix_ms(),
-            lookup: std::array::from_fn(|_| AtomicU64::new(0)),
-            store: std::array::from_fn(|_| AtomicU64::new(0)),
-            lookup_reasons: std::array::from_fn(|_| AtomicU64::new(0)),
-            store_reasons: std::array::from_fn(|_| AtomicU64::new(0)),
+            stripes: Box::new(std::array::from_fn(|_| DiagnosticStripe::default())),
         }
     }
 }
 
 impl Diagnostics {
+    #[inline]
     pub(super) fn lookup(&self, decision: LookupDecision) {
-        self.lookup[decision.outcome as usize].fetch_add(1, Ordering::Relaxed);
+        let stripe = &self.stripes[crate::striped::thread_slot()];
+        stripe.lookup[decision.outcome as usize].fetch_add(1, Ordering::Relaxed);
         if let Some(reason) = decision.reason {
-            self.lookup_reasons[reason as usize].fetch_add(1, Ordering::Relaxed);
+            stripe.lookup_reasons[reason as usize].fetch_add(1, Ordering::Relaxed);
         }
     }
+
+    #[inline]
     pub(super) fn store(&self, decision: StoreDecision) {
-        self.store[decision.outcome as usize].fetch_add(1, Ordering::Relaxed);
+        let stripe = &self.stripes[crate::striped::thread_slot()];
+        stripe.store[decision.outcome as usize].fetch_add(1, Ordering::Relaxed);
         if let Some(reason) = decision.reason {
-            self.store_reasons[reason as usize].fetch_add(1, Ordering::Relaxed);
+            stripe.store_reasons[reason as usize].fetch_add(1, Ordering::Relaxed);
         }
     }
+
     pub(super) fn snapshot(&self) -> Value {
-        let reasons = |counters: &[AtomicU64; 10]| -> Value {
+        let sum_lookup = |index: usize| -> u64 {
+            self.stripes
+                .iter()
+                .map(|s| s.lookup[index].load(Ordering::Relaxed))
+                .sum()
+        };
+        let sum_store = |index: usize| -> u64 {
+            self.stripes
+                .iter()
+                .map(|s| s.store[index].load(Ordering::Relaxed))
+                .sum()
+        };
+        let reasons = |select: fn(&DiagnosticStripe) -> &[AtomicU64; 10]| -> Value {
             REASONS
                 .iter()
                 .map(|reason| {
+                    let count: u64 = self
+                        .stripes
+                        .iter()
+                        .map(|s| select(s)[*reason as usize].load(Ordering::Relaxed))
+                        .sum();
                     (
                         serde_json::to_value(reason)
                             .unwrap()
                             .as_str()
                             .unwrap()
                             .to_owned(),
-                        json!(counters[*reason as usize].load(Ordering::Relaxed)),
+                        json!(count),
                     )
                 })
                 .collect()
         };
-        json!({"scope":"cache_generation", "since_ms":self.since_ms, "lookup":{
-            "fresh":self.lookup[0].load(Ordering::Relaxed), "stale":self.lookup[1].load(Ordering::Relaxed),
-            "miss":self.lookup[2].load(Ordering::Relaxed), "bypass":self.lookup[3].load(Ordering::Relaxed),
-            "disabled":self.lookup[4].load(Ordering::Relaxed), "reasons":reasons(&self.lookup_reasons)},
-            "store":{"admitted":self.store[0].load(Ordering::Relaxed), "replaced":self.store[1].load(Ordering::Relaxed),
-            "skipped":self.store[2].load(Ordering::Relaxed), "superseded_only":self.store[3].load(Ordering::Relaxed),
-            "reasons":reasons(&self.store_reasons)}})
+        json!({
+            "scope": "cache_generation",
+            "since_ms": self.since_ms,
+            "lookup": {
+                "fresh": sum_lookup(0),
+                "stale": sum_lookup(1),
+                "miss": sum_lookup(2),
+                "bypass": sum_lookup(3),
+                "disabled": sum_lookup(4),
+                "reasons": reasons(|s| &s.lookup_reasons)
+            },
+            "store": {
+                "admitted": sum_store(0),
+                "replaced": sum_store(1),
+                "skipped": sum_store(2),
+                "superseded_only": sum_store(3),
+                "reasons": reasons(|s| &s.store_reasons)
+            }
+        })
     }
 }

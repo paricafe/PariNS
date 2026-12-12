@@ -264,10 +264,10 @@ fn capacity_lru_variants_and_bytes_remain_bounded() {
         .shards
         .iter()
         .map(|s| {
-            let s = s.lock().unwrap();
+            let s = s.read();
             s.partitions
                 .iter()
-                .flat_map(|p| p.lru.iter())
+                .flat_map(|p| p.iter())
                 .map(|(_, e)| e.charge)
                 .sum::<usize>()
         })
@@ -1045,8 +1045,8 @@ fn outstanding_readers_remain_charged_after_invalidation() {
     insert(&cache, &q, &answer(&q, 1, 60), Scope::NoEcs, now);
     let key = Key::of(&q).unwrap();
     let held = {
-        let shard = cache.shards[cache.shard(&key)].lock().unwrap();
-        Arc::clone(&shard.buckets.get(&key).unwrap()[0])
+        let shard = cache.shards[cache.shard(&key)].read();
+        Arc::clone(&shard.buckets.get(&key).unwrap().entries[0])
     };
     let charge = held.charge;
     cache.invalidate(None, None, None);
@@ -1079,8 +1079,8 @@ fn byte_limit_rejects_unplaceable_entries_without_evicting_hot_residents() {
         insert(&cache, &hot, &hot_answer, Scope::NoEcs, now);
         insert(&cache, &held, &held_answer, Scope::NoEcs, now);
         let reader = {
-            let shard = cache.shards[0].lock().unwrap();
-            Arc::clone(&shard.buckets[&Key::of(&held).unwrap()][0])
+            let shard = cache.shards[0].read();
+            Arc::clone(&shard.buckets[&Key::of(&held).unwrap()].entries[0])
         };
         if detached {
             assert_eq!(

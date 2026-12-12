@@ -212,8 +212,8 @@ fn resident_entries_and_held_reader_bytes_are_reported_separately() {
     let q = query("held.test.");
     insert(&cache, &q, &answer(&q, 1, 60), Scope::NoEcs, now);
     let held = {
-        let shard = cache.shards[0].lock().unwrap();
-        Arc::clone(&shard.buckets.get(&Key::of(&q).unwrap()).unwrap()[0])
+        let shard = cache.shards[0].read();
+        Arc::clone(&shard.buckets.get(&Key::of(&q).unwrap()).unwrap().entries[0])
     };
     cache.invalidate(None, None, None);
     let part = partition(&cache, "positive");

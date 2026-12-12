@@ -246,11 +246,11 @@ fn cname_negative_restore_preserves_partition_lifetime_and_cold_state() {
         }
         assert_eq!(restored.diagnostics_snapshot()["store"]["admitted"], 0);
         {
-            let shard = restored.shards[0].lock().unwrap();
-            let (_, entry) = shard.partitions[1].lru.iter().next().unwrap();
+            let shard = restored.shards[0].read();
+            let (_, entry) = shard.partitions[1].iter().next().unwrap();
             assert!(entry.negative);
             assert_eq!(entry.hits.load(Ordering::Relaxed), 0);
-            assert_eq!(entry.retention, entry.lifetime);
+            assert_eq!(entry.retention_secs, entry.lifetime_secs);
         }
         let hit = restored.peek(&q, outgoing, now, false).unwrap();
         assert_eq!(hit.scope, scope);

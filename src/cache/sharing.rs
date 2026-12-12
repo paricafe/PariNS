@@ -229,12 +229,16 @@ impl Table {
 
     pub(super) fn states<'a>(
         &'a self,
-        name: &'a Name,
+        name: &Name,
         kind: Option<RecordType>,
         now: Instant,
     ) -> impl Iterator<Item = State> + 'a {
+        let mut target_buf = [0u8; 255];
+        let target_len = super::key::encode_name_wire(name, &mut target_buf);
         self.records.iter().filter_map(move |(class, phase)| {
-            if &class.key.name != name || kind.is_some_and(|k| k != class.key.kind) {
+            if !class.key.matches_name_wire(&target_buf[..target_len])
+                || kind.is_some_and(|k| k != class.key.kind())
+            {
                 return None;
             }
             match phase {
@@ -271,12 +275,19 @@ impl Table {
             self.records.clear();
             return;
         }
+        let target = name.map(|n| {
+            let mut buf = [0u8; 255];
+            let len = super::key::encode_name_wire(n, &mut buf);
+            (buf, len)
+        });
         let matched: Vec<_> = self
             .records
             .iter()
             .filter(|(class, _)| {
-                name.is_none_or(|n| &class.key.name == n)
-                    && kind.is_none_or(|k| class.key.kind == k)
+                target
+                    .as_ref()
+                    .is_none_or(|(buf, len)| class.key.matches_name_wire(&buf[..*len]))
+                    && kind.is_none_or(|k| class.key.kind() == k)
                     && family.is_none_or(|ipv4| class.ipv4 == ipv4)
             })
             .map(|(class, _)| class.clone())

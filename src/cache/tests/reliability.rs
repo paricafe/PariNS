@@ -161,9 +161,9 @@ fn padding_is_not_a_cache_key_or_stored_wire_option_and_unknowns_still_bypass() 
         );
     }
     let key = Key::of(&query).unwrap();
-    let shard = cache.shards[cache.shard(&key)].lock().unwrap();
+    let shard = cache.shards[cache.shard(&key)].read();
     assert!(
-        protocol::decode(&shard.buckets[&key][0].wire)
+        protocol::decode(&shard.buckets[&key].entries[0].wire)
             .unwrap()
             .edns
             .is_none()

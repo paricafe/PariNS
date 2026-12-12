@@ -1,0 +1,111 @@
+web/src/pages/observability/OverviewPage.tsx
+  21c28a6cad523e80 5,14-15,21-22,67,90,93-94,135,153,181,201,203,206-209,212,229-233,236-240,245,247,255-257,259-266,276-296,300
+web/src/pages/observability/observability.css
+  21c28a6cad523e80 17,22,26-34
+web/src/pages/observability/LogDetail.tsx
+  21c28a6cad523e80 1-64
+web/src/pages/observability/trend.css
+  21c28a6cad523e80 1-14
+web/src/pages/observability/DetailPopover.tsx
+  21c28a6cad523e80 26,28,30,35,37-42,52-53,57
+web/src/pages/observability/__tests__/trend.test.tsx
+  21c28a6cad523e80 46-53,60-99
+web/src/style.css
+  21c28a6cad523e80 432-444,446-481,484-495,497-498,503-505,508,539-579,670,672-674,676-677
+web/src/pages/config/SettingsPage.tsx
+  21c28a6cad523e80 20,243
+web/src/pages/observability/logs.css
+  21c28a6cad523e80 1-188
+web/src/pages/observability/TrendChart.tsx
+  21c28a6cad523e80 1-2,5,8,10-12,14,16-22,25-53,55-57,60-73,75-79,81-82,85-86,89-127,130,136,139-142,145-146,148,150,155-156,158-164,166,168,170-177,189-193,198,201-214,217-218,223,225-227,230-231
+web/src/i18n/console.ts
+  21c28a6cad523e80 112,126-127,137
+web/src/i18n/views.ts
+  21c28a6cad523e80 108-136,147-149,160-161,163
+web/src/pages/observability/CacheMeters.tsx
+  21c28a6cad523e80 1-22
+web/src/pages/observability/__tests__/observability.test.tsx
+  21c28a6cad523e80 98-116,277-299
+web/src/App.tsx
+  21c28a6cad523e80 229-231
+web/src/pages/observability/LogsPage.tsx
+  21c28a6cad523e80 1,8,11-12,22,28,33-44,53,55-56,59-62,90-95,97,105,110,112,120,226-227,239-243,250,288-294,296-300,329-348,389,394-395,403-412,414-419,422-436,438-439,441-447,449-451,467-505,507-510,513-518
+web/src/pages/observability/__tests__/live.test.tsx
+  21c28a6cad523e80 341-356,424-441
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.2.8-ntes.10",
+  "base_commit_sha": "f6186dcbd45aad208a11371856015f6f948d18eb",
+  "prompts": {
+    "21c28a6cad523e80": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26909-c4e8-7540-95b2-2db2346eb1b7",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Natsuki-Kaede",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 1,
+      "accepted_lines": 1667,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "web/src/pages/observability/CacheMeters.tsx": {
+          "accepted_lines": 22
+        },
+        "web/src/pages/observability/trend.css": {
+          "accepted_lines": 14
+        },
+        "web/src/pages/observability/LogDetail.tsx": {
+          "accepted_lines": 64
+        },
+        "web/src/pages/observability/DetailPopover.tsx": {
+          "accepted_lines": 19
+        },
+        "web/src/pages/observability/OverviewPage.tsx": {
+          "accepted_lines": 107
+        },
+        "web/src/pages/config/SettingsPage.tsx": {
+          "accepted_lines": 32
+        },
+        "web/src/pages/observability/__tests__/live.test.tsx": {
+          "accepted_lines": 68
+        },
+        "web/src/App.tsx": {
+          "accepted_lines": 62
+        },
+        "web/src/style.css": {
+          "accepted_lines": 497
+        },
+        "web/src/pages/observability/__tests__/trend.test.tsx": {
+          "accepted_lines": 68
+        },
+        "web/src/pages/observability/LogsPage.tsx": {
+          "accepted_lines": 186
+        },
+        "web/src/i18n/console.ts": {
+          "accepted_lines": 6
+        },
+        "web/src/pages/observability/observability.css": {
+          "accepted_lines": 11
+        },
+        "web/src/pages/observability/logs.css": {
+          "accepted_lines": 188
+        },
+        "web/src/i18n/storage.ts": {
+          "deletions": 1
+        },
+        "web/src/i18n/views.ts": {
+          "accepted_lines": 59
+        },
+        "web/src/pages/observability/TrendChart.tsx": {
+          "accepted_lines": 180
+        },
+        "web/src/pages/observability/__tests__/observability.test.tsx": {
+          "accepted_lines": 84
+        }
+      }
+    }
+  }
+}

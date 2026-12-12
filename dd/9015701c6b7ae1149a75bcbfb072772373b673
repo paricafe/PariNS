@@ -1,0 +1,29 @@
+src/https_reader.rs
+  d361ba6f7d491761 336-337
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.2.8-ntes.10",
+  "base_commit_sha": "dd9015701c6b7ae1149a75bcbfb072772373b673",
+  "prompts": {
+    "d361ba6f7d491761": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2699f-4061-7d22-8621-4dce8d355ee3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Natsuki-Kaede",
+      "messages": [],
+      "total_additions": 2,
+      "total_deletions": 0,
+      "accepted_lines": 2,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "src/https_reader.rs": {
+          "additions": 2,
+          "accepted_lines": 2
+        }
+      }
+    }
+  }
+}

@@ -217,6 +217,7 @@ pub(super) async fn idle(usage: Arc<Usage>, after: Duration) {
 
 pub(super) struct Client {
     pub spec: Endpoint,
+    fixed_address: Option<SocketAddr>,
     bootstrap: Vec<SocketAddr>,
     addresses: Mutex<Option<(Instant, Vec<SocketAddr>)>>,
     tls: Option<Arc<ClientConfig>>,
@@ -280,8 +281,14 @@ impl Client {
             .as_ref()
             .filter(|_| settings.prefer_h3 && spec.protocol == Protocol::Https)
             .map(|tls| super::h3::Client::new(tls.clone()));
+        let fixed_address = spec
+            .host
+            .parse::<IpAddr>()
+            .ok()
+            .map(|address| SocketAddr::new(address, spec.port));
         Ok(Self {
             spec,
+            fixed_address,
             bootstrap: settings.bootstrap.clone(),
             addresses: Mutex::new(None),
             tls: tls.map(Arc::new),
@@ -433,11 +440,15 @@ impl Client {
         scope: &AttemptScope,
     ) -> Result<super::Exchange> {
         let mut error = anyhow::anyhow!("no upstream address");
-        let addresses = match self.spec.host.parse::<IpAddr>() {
-            Ok(address) => vec![SocketAddr::new(address, self.spec.port)],
-            Err(_) => self.addresses(deadline, scope).await?,
+        let dynamic;
+        let addresses: &[SocketAddr] = match &self.fixed_address {
+            Some(address) => std::slice::from_ref(address),
+            None => {
+                dynamic = self.addresses(deadline, scope).await?;
+                &dynamic
+            }
         };
-        for address in addresses {
+        for &address in addresses {
             ensure!(scope.remaining(), "upstream deadline exhausted");
             let response = match self.spec.protocol {
                 Protocol::Udp => {

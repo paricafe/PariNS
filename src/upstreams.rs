@@ -327,7 +327,9 @@ impl Pool {
             "upstream deadline exhausted"
         );
         if self.settings.mode == Mode::Weighted {
-            let index = {
+            let index = if self.endpoints.len() == 1 {
+                0
+            } else {
                 let mut scores = self.scores.lock().unwrap_or_else(|e| e.into_inner());
                 let mut selected = 0;
                 let mut total = 0;

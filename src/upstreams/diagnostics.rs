@@ -100,6 +100,7 @@ pub struct Operation(Arc<OperationInner>);
 struct OperationInner {
     trace: Option<Mutex<Trace>>,
     observer: Option<Observer>,
+    metrics: Option<Arc<crate::metrics::Metrics>>,
     sent: Option<Arc<AtomicBool>>,
 }
 impl Operation {
@@ -107,6 +108,15 @@ impl Operation {
         Self(Arc::new(OperationInner {
             trace: trace_enabled.then(|| Mutex::new(Trace::default())),
             observer,
+            metrics: None,
+            sent: None,
+        }))
+    }
+    pub(crate) fn with_metrics(trace_enabled: bool, metrics: Arc<crate::metrics::Metrics>) -> Self {
+        Self(Arc::new(OperationInner {
+            trace: trace_enabled.then(|| Mutex::new(Trace::default())),
+            observer: None,
+            metrics: Some(metrics),
             sent: None,
         }))
     }
@@ -126,6 +136,9 @@ impl Operation {
             .map(|trace| trace.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
     fn record(&self, record: AttemptRecord) {
+        if let Some(metrics) = &self.0.metrics {
+            metrics.record_upstream_attempt(&record);
+        }
         if let Some(observer) = &self.0.observer {
             observer(&record);
         }

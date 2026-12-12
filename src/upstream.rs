@@ -1,6 +1,10 @@
 //! A single upstream transaction.
 
-use std::net::SocketAddr;
+use std::{
+    net::SocketAddr,
+    ops::{Deref, DerefMut},
+    sync::{Mutex, OnceLock},
+};
 
 use anyhow::{Result, ensure};
 use hickory_proto::op::Message;
@@ -12,6 +16,54 @@ use crate::upstreams::{
     diagnostics::{ActualProtocol, AttemptScope, OptionalAttempt, Stage},
     not_sent,
 };
+
+const MAX_POOLED_UDP_BUFFERS: usize = 64;
+
+fn udp_buffer_pool() -> &'static Mutex<Vec<Vec<u8>>> {
+    static POOL: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_POOLED_UDP_BUFFERS)))
+}
+
+struct PooledBuffer(Vec<u8>);
+
+impl PooledBuffer {
+    fn take() -> Self {
+        if let Ok(mut pool) = udp_buffer_pool().try_lock()
+            && let Some(mut buf) = pool.pop()
+        {
+            if buf.len() != MAX_MESSAGE {
+                buf.resize(MAX_MESSAGE, 0);
+            }
+            return Self(buf);
+        }
+        Self(vec![0; MAX_MESSAGE])
+    }
+}
+
+impl Deref for PooledBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl DerefMut for PooledBuffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl Drop for PooledBuffer {
+    fn drop(&mut self) {
+        if self.0.capacity() >= MAX_MESSAGE
+            && let Ok(mut pool) = udp_buffer_pool().try_lock()
+            && pool.len() < MAX_POOLED_UDP_BUFFERS
+        {
+            pool.push(std::mem::take(&mut self.0));
+        }
+    }
+}
 
 pub(crate) async fn exchange_tcp_observed(
     query: &Message,
@@ -86,7 +138,7 @@ pub(crate) async fn exchange_observed(
         let wire = protocol::encode_hop(&outbound, false, false, 128, MAX_MESSAGE)?;
         attempt.stage(Stage::RequestWrite);
         socket.send(&wire).await.map_err(not_sent)?;
-        let mut buffer = vec![0; MAX_MESSAGE];
+        let mut buffer = PooledBuffer::take();
         loop {
             attempt.stage(Stage::ResponseRead);
             let length = socket.recv(&mut buffer).await?;

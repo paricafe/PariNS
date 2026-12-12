@@ -46,7 +46,6 @@ export const apiMessages = {
 } as const;
 
 export const uiMessages = {
-  logSearchPlaceholder: ["cache.test 或 192.0.2.1", "cache.test or 192.0.2.1"],
   "title": ["PariNS · 控制台", "PariNS · Console"],
   "skip": ["跳到主要内容", "Skip to main content"],
   "brand": ["DNS 控制台", "DNS console"],
@@ -110,7 +109,7 @@ export const uiMessages = {
   "legendCache": ["缓存命中", "Cache hits"],
   "legendBlocked": ["拦截", "Blocked"],
   "responses": ["响应结果", "Responses"],
-  "responsesHelp": ["与上方总数相同，自上次清零起累计。", "Cumulative since the totals were last reset, like the numbers above."],
+  "responsesHelp": ["自上次清零起累计", "Cumulative since the last reset"],
   "latencyDistribution": ["响应时间分布", "Response time distribution"],
   "latencyDistributionHelp": ["包括已取消的查询。", "Includes cancelled queries."],
   "maintenance": ["DNS 状态", "DNS status"],
@@ -124,7 +123,8 @@ export const uiMessages = {
   "updated": ["更新时间", "Last updated"],
   "logSettings": ["记录设置", "Log settings"],
   "refreshLatest": ["刷新", "Refresh"],
-  "logSearch": ["搜索域名、客户端或上游", "Search name, client or upstream"],
+  logSearchPlaceholder: ["域名、记录类型、客户端或上游", "Name, type, client or upstream"],
+  "logSearch": ["搜索域名、记录类型、客户端或上游", "Search name, type, client or upstream"],
   "result": ["结果", "Result"],
   "allResults": ["全部结果", "All results"],
   "success": ["成功", "Success"],
@@ -134,7 +134,7 @@ export const uiMessages = {
   "clearFilters": ["清除筛选", "Clear filters"],
   "logsUnread": ["正在等待查询记录", "Waiting for the query log"],
   "clearLogs": ["清空记录…", "Clear log…"],
-  "earlier": ["更早的查询 →", "Older queries →"],
+  "earlier": ["更早的查询", "Older queries"],
   "observe": ["监控", "Monitoring"],
   "configuration": ["设置", "Settings"],
   "draft": ["正在编辑的配置", "Configuration being edited"],
@@ -243,5 +243,4 @@ export const appMessages = {
   "clearLogsUnknown": ["无法确认是否已清空。请检查与 PariNS 的连接后再核对。", "Clearing couldn't be confirmed. Check the connection to PariNS, then check again."],
   "enableListener": ["请先在下方开启对应的加密 DNS 并填写监听地址。", "Turn on the encrypted DNS protocol below and enter its listen address first."],
   "templateInvalid": ["配置模板有问题（{key}），请检查安装文件。", "The configuration template has a problem ({key}). Check the installation files."],
-  "logSummary": ["本页 {count} 条 · 共 {total} 条 · 更新于 {time}", "{count} on this page · {total} in total · Updated {time}"],
 } as const;

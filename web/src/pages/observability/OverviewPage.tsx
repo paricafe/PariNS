@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../../session/client";
 import { formatDate, formatNumber, translate, type Language } from "../../i18n";
 import { TrendChart } from "./TrendChart";
-import { averageLatencyMillis, cacheHitRate, histogramRows, type ListenerStatus, type StatsView, type StatusView } from "./metrics";
+import { averageLatencyMillis, cacheHitRate, histogramRows, type ListenerStatus, type StatsView, type StatusView, type TrendKey } from "./metrics";
 import "./observability.css";
 import { Odometer } from '../../components/Odometer';
 import { Disclosure } from '../../components/Disclosure';
@@ -11,12 +11,15 @@ import { Segmented } from '../../components/Segmented';
 import { StorageStatusPanel } from './StorageStatusPanel';
 import { CacheDiagnosticsPanel } from './CacheDiagnosticsPanel';
 import { TransportDiagnostics } from './TransportDiagnostics';
-import { Ban, Gauge, RefreshCw, Search, Zap } from 'lucide-react';
+import { CacheMeters } from './CacheMeters';
+import { ArrowUpRight, Ban, Gauge, RefreshCw, Search, Zap } from 'lucide-react';
 
 export interface OverviewPageProps {
   api: ApiClient;
   language: Language;
   onOpenDns: () => void;
+  onOpenLogs?: (blocked: boolean) => void;
+  onOpenCache?: () => void;
   upstreamCount?: number | null;
 }
 
@@ -61,7 +64,7 @@ function ResultBars({ rows, language }: { rows: readonly { label: string; count:
 function Distribution({ rows, language }: { rows: readonly { label: string; count: number }[] | null; language: Language }) {
   if (!rows) return <p className="muted small">{translate("views.chartUnavailable", language)}</p>;
   const total = rows.reduce((sum, row) => sum + row.count, 0);
-  return <div className="table-scroll">
+  return <div className="table-scroll latency-table">
     <table className="data-table">
       <thead><tr>
         <th scope="col">{translate("views.category", language)}</th>
@@ -84,9 +87,11 @@ function Distribution({ rows, language }: { rows: readonly { label: string; coun
   </div>;
 }
 
-export function OverviewPage({ api, language, onOpenDns, upstreamCount = null }: OverviewPageProps) {
+export function OverviewPage({ api, language, onOpenDns, onOpenLogs, onOpenCache, upstreamCount = null }: OverviewPageProps) {
   const [status, setStatus] = useState<StatusView | null>(null);
   const [stats, setStats] = useState<StatsView | null>(null);
+  const [hiddenSeries, setHiddenSeries] = useState<TrendKey[]>([]);
+  const [statsTime, setStatsTime] = useState<number | null>(null);
   const [updated, setUpdated] = useState<number | null>(null);
   const [statusFailed, setStatusFailed] = useState(false);
   const [statsFailed, setStatsFailed] = useState(false);
@@ -127,7 +132,7 @@ export function OverviewPage({ api, language, onOpenDns, upstreamCount = null }:
       statsBusy = true;
       try {
         const next = await api.request<StatsView>("stats", 'GET', undefined, undefined, { query });
-        if (active) { setStats(next); setShown(query); setStatsFailed(false); lastStats = Date.now(); }
+        if (active) { setStats(next); setShown(query); setStatsFailed(false); lastStats = Date.now(); setStatsTime(lastStats); }
       } catch {
         if (active) setStatsFailed(true);
       } finally { statsBusy = false; }
@@ -145,6 +150,7 @@ export function OverviewPage({ api, language, onOpenDns, upstreamCount = null }:
 
   const t = (key: string, params?: Record<string, string | number>) => translate(key, language, params);
   const running = status?.running === true;
+  const cache = running ? status?.cache : null;
   const counters = stats?.totals.metrics.counters;
   const latency = stats?.totals.metrics.request_latency;
   const hours = shown.range === 'custom' ? (Number(shown.to_ms) - Number(shown.from_ms)) / 3_600_000 : shown.range === '7d' ? 168 : shown.range === '24h' ? 24 : 1;
@@ -172,7 +178,7 @@ export function OverviewPage({ api, language, onOpenDns, upstreamCount = null }:
         : health === 'starting' || !status.dns_health.ready ? t('shell.summaryStarting')
           : troubled ? t(recursive ? 'shell.summaryRecursion' : 'shell.summaryUpstream')
             : counters ? hitRate === null ? t(counters.requests === 1 ? 'shell.summaryQueriesOnlyOne' : 'shell.summaryQueriesOnly', { count: value(counters.requests, language) })
-              : t(counters.requests === 1 ? 'shell.summaryQueriesOne' : 'shell.summaryQueries', { count: value(counters.requests, language), percent: formatNumber(hitRate, language, { maximumFractionDigits: 0 }) }) : null;
+              : t(counters.requests === 1 ? 'shell.summaryQueriesOne' : 'shell.summaryQueries', { count: value(counters.requests, language), percent: formatNumber(hitRate, language, { maximumFractionDigits: 1 }) }) : null;
   const kpis = [
     { key: "requests", icon: Search, label: t("ui.requests"), raw: counters?.requests ?? null, format: (n: number) => formatNumber(Math.round(n), language) },
     { key: "cache", icon: Zap, label: t("ui.hitRate"), tip: t('shell.hitRateHelp'), raw: hitRate, format: (n: number) => `${formatNumber(n, language, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%` },
@@ -192,16 +198,18 @@ export function OverviewPage({ api, language, onOpenDns, upstreamCount = null }:
   })) : null;
 
   return <div className="page-stack overview">
-    <header className="overview-head large-title">
+    <header className="overview-head large-title" data-tone={statusFailed ? 'idle' : tone}>
       <div>
-        <h1 aria-live="polite">{headline}</h1>
+        <h1 aria-live="polite"><span className="pulse" aria-hidden="true" />{headline}</h1>
         {summary ? <p className="overview-summary">{summary}</p> : <div className="skeleton" style={{ width: 'min(420px, 80%)', height: 16 }} aria-hidden="true" />}
       </div>
-      <button type="button" className="button secondary" onClick={() => refresh((key) => key + 1)}><RefreshCw size={16} aria-hidden="true" />{t("ui.refresh")}</button>
+      <div className="overview-actions button-group">
+        {onOpenLogs && <button type="button" className="button secondary" onClick={() => onOpenLogs(false)}>{t("views.viewLog")}<ArrowUpRight size={16} aria-hidden="true" /></button>}
+        <button type="button" className="button secondary overview-refresh" aria-label={t("ui.refresh")} title={t("ui.refresh")} onClick={() => refresh((key) => key + 1)}><RefreshCw size={16} aria-hidden="true" /></button>
+      </div>
     </header>
 
-    <section className="panel status-strip" data-tone={tone} aria-label={t("ui.maintenance")}>
-      <span className="pulse" aria-hidden="true" />
+    <section className="status-strip" aria-label={t("ui.maintenance")}>
       <div className="status-strip-main">
         {status === null ? <strong>{t("ui.loadingStatus")}</strong> : !(running && status.dns_health.ready) && <strong>{t(`reliability.${transition ?? (health === 'failed' ? status.dns_health.code === 'startup_failed' ? 'startupFailed' : 'runtimeFailed' : health)}`)}</strong>}
         <span className={running && status?.dns_health.ready ? undefined : 'muted'}>{status && !status.dns_health.ready && <span>{t('reliability.notReady')}</span>}{status?.listen ? <>{!status.dns_health.ready && ' · '}{t('shell.statusListening', { address: status.listen })}</> : health === 'unconfigured' && <> · {t("app.notConfigured")}</>}{running && status?.uptime_seconds != null && <> · {t('shell.statusUp', { duration: uptime(status.uptime_seconds, language) })}</>}</span>
@@ -218,29 +226,44 @@ export function OverviewPage({ api, language, onOpenDns, upstreamCount = null }:
       ? <StartupFailure error={status.last_error} t={t} />
       : <p role="alert" className="notice error">{status.last_error}</p>)}
 
-    <section aria-label={t("ui.statsScope")} className="kpi-grid">
-      {kpis.map((item) => <div key={item.key} className="kpi-card glass">
-        <p className="kpi-label"><item.icon size={15} aria-hidden="true" />{item.label}{"tip" in item && item.tip && <InfoTip text={item.tip} label={t('shell.about', { label: item.label })} />}</p>
+    <section aria-label={t("ui.statsScope")} className="overview-totals panel">
+      <div className="kpi-grid">
+      {kpis.map((item) => <div key={item.key} className="kpi-card">
+        <p className="kpi-label"><item.icon size={15} aria-hidden="true" />{item.label}{"tip" in item && item.tip && <InfoTip text={item.tip} label={t('shell.about', { label: item.label })} />}
+          {item.key === 'blocked' && onOpenLogs && <button className="kpi-link" type="button" title={t("views.viewBlocked")} aria-label={t("views.viewBlocked")} onClick={() => onOpenLogs(true)}><ArrowUpRight size={16} /></button>}</p>
         <p className="kpi-value num">{item.raw === null ? (stats || statsFailed ? "—" : <span className="skeleton" style={{ display: 'inline-block', width: 96, height: 30 }} aria-hidden="true" />) : <Odometer text={item.format(item.raw)} />}</p>
       </div>)}
+      </div>
+      {stats && statsTime && <div className="statistics-caption small muted">
+        <span>{t('storage.totalsSince', { time: formatDate(stats.totals.since_ms, language, { dateStyle: 'medium', timeStyle: 'short' }) })}</span>
+        <span>{t('views.statisticsUpdated', { time: formatDate(statsTime, language, { timeStyle: 'medium' }) })}</span>
+      </div>}
     </section>
 
     <div className="overview-charts">
       <section className="panel" aria-labelledby="parins-trend-title">
-        <div className="panel-head">
+        <div className="panel-head trend-head">
           <h2 id="parins-trend-title">{t("ui.activity")}</h2>
+          <Segmented className="trend-range" label={t('ui.trendRange')} options={['1h', '24h', '7d', 'custom'].map((range, index) => ({ value: range, label: t(`storage.${['hour1', 'hour24', 'day7', 'custom'][index]}`) }))} value={range} onChange={(next) => { setRange(next); setRangeError(false); if (next !== 'custom') setQuery({ range: next }); }} />
         </div>
-        <Segmented className="trend-range" label={t('ui.trendRange')} options={['1h', '24h', '7d', 'custom'].map((range, index) => ({ value: range, label: t(`storage.${['hour1', 'hour24', 'day7', 'custom'][index]}`) }))} value={range} onChange={(next) => { setRange(next); setRangeError(false); if (next !== 'custom') setQuery({ range: next }); }} />
         {range === 'custom' && <form className="custom-range" onSubmit={(event) => {
           event.preventDefault(); const from = new Date(customFrom).getTime(); const to = new Date(customTo).getTime();
           if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to || from < 0) { setRangeError(true); return; }
           setRangeError(false); setQuery({ range: 'custom', from_ms: String(from), to_ms: String(to) });
         }}><label className="field">{t('storage.from')}<input type="datetime-local" value={customFrom} onChange={(event) => setCustomFrom(event.target.value)} required /></label><label className="field">{t('storage.to')}<input type="datetime-local" value={customTo} onChange={(event) => setCustomTo(event.target.value)} required /></label><button className="button secondary" type="submit">{t('ui.filter')}</button></form>}
         {rangeError && <p role="alert" className="error small">{t('storage.rangeInvalid')}</p>}
-        <div className="trend-body">{statsFailed && <p role="status" className="muted small">{t("app.statsUnavailable")}</p>}
-          <TrendChart samples={stats?.samples ?? []} hours={hours} end={shown.range === 'custom' ? Number(shown.to_ms) : undefined} language={language} /></div>
+        <div className="trend-body">{statsFailed && <p role="status" className="muted small">{t(stats && shown !== query ? "views.retainedRange" : "app.statsUnavailable")}</p>}
+          {stats && shown !== query && !statsFailed && <p role="status" className="muted small">{t('views.trendLoading')}</p>}
+          <TrendChart custom={shown.range === 'custom'} hiddenSeries={hiddenSeries} samples={stats?.samples ?? []} hours={hours} end={shown.range === 'custom' ? Number(shown.to_ms) : statsTime ?? undefined} language={language} /></div>
         <div className="trend-legend">
-          {(["legendRequests", "legendCache", "legendBlocked"] as const).map((key, index) => <span key={key} data-series={index}>{t(`ui.${key}`)}</span>)}
+          {(['requests', 'cache_hits', 'blocked'] as const).map((key, index) => {
+            const visible = !hiddenSeries.includes(key);
+            return <button type="button" key={key} data-series={index} aria-pressed={visible}
+              disabled={visible && hiddenSeries.length === 2}
+              onClick={() => setHiddenSeries(visible ? [...hiddenSeries, key] : hiddenSeries.filter((item) => item !== key))}>
+              {t(['ui.legendRequests', 'ui.legendCache', 'ui.legendBlocked'][index])}
+            </button>;
+          })}
         </div>
       </section>
       <section className="panel" aria-labelledby="parins-response-title">
@@ -250,16 +273,32 @@ export function OverviewPage({ api, language, onOpenDns, upstreamCount = null }:
       </section>
     </div>
 
+    <div className="overview-charts overview-resources">
+      <section className="panel overview-latency" aria-labelledby="parins-latency-title">
+        <h2 id="parins-latency-title">{t("ui.latencyDistribution")}</h2>
+        <p className="muted small">{t("ui.latencyDistributionHelp")}</p>
+        <Distribution rows={distribution} language={language} />
+      </section>
+      <section className="panel cache-summary" aria-labelledby="overview-cache">
+        <div className="panel-head">
+          <h2 id="overview-cache">{t('views.cacheCurrent')}</h2>
+          {onOpenCache && <button className="inline-action" type="button" onClick={onOpenCache}>{t('views.viewCache')}<ArrowUpRight size={15} aria-hidden="true" /></button>}
+        </div>
+        {cache ? <>
+          <CacheMeters cache={cache} language={language} />
+          <dl className="cache-counts">
+            {([['positive', cache.positive_entries], ['negative', cache.negative_entries], ['evictions', cache.evictions], ['rejections', cache.rejections]] as const).map(([key, count]) =>
+              <div key={key}><dt>{t('views.' + key)}</dt><dd className="num">{value(count, language)}</dd></div>)}
+          </dl>
+        </> : <p className="muted small">{t('views.statsUnavailable')}</p>}
+      </section>
+    </div>
+
     <Disclosure title={t('shell.advanced')}>
       <div className="advanced-stack">
         {status && <p className="small muted">{t('reliability.runtimeGeneration', { time: formatDate(status.dns_health.changed_at_ms, language, { dateStyle: 'short', timeStyle: 'medium' }) })}{status.dns_health.code && <> · <code>{status.dns_health.code}</code></>}</p>}
-        <p className="small muted">{t("ui.statsHelp")}{stats && <> {t('storage.totalsSince', { time: formatDate(stats.totals.since_ms, language, { dateStyle: 'medium', timeStyle: 'short' }) })}</>}</p>
+        <p className="small muted">{t("ui.statsHelp")}</p>
         {status && <StorageStatusPanel status={status.storage} language={language} compact />}
-        <section className="panel" aria-labelledby="parins-latency-title">
-          <h2 id="parins-latency-title">{t("ui.latencyDistribution")}</h2>
-          <p className="muted small">{t("ui.latencyDistributionHelp")}</p>
-          <Distribution rows={distribution} language={language} />
-        </section>
         {status?.diagnostics.cache && <CacheDiagnosticsPanel value={status.diagnostics.cache} language={language} />}
         {status && <TransportDiagnostics upstreams={status.diagnostics.upstreams} recursion={status.diagnostics.recursion} quic={status.diagnostics.quic} language={language} />}
         <section className="panel" aria-labelledby="parins-service-title">

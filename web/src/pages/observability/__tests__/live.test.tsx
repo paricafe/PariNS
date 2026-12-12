@@ -338,6 +338,22 @@ describe('LogsPage live updates', () => {
     expect(FakeSocket.instances).toHaveLength(2);
   });
 
+  it('anchors the adjacent newer page even after live inserts make the first page longer than 50', async () => {
+    const first = Array.from({ length: 50 }, (_, i) => row(100 - i, i ? i + '.test' : 'example.test'));
+    const { api, socket } = await mount(({ before_id }) => before_id === null
+      ? page(first, 3, 51)
+      : before_id === 51 ? page([row(50, 'older.test')]) : page([row(101, 'live.test'), ...first], 3, 51));
+    act(() => socket.push({ type: 'entries', entries: [row(101, 'live.test')], cursor: 101, more: false }));
+    fireEvent.click(screen.getByRole('button', { name: /Older queries/ }));
+    await screen.findByText('older.test');
+    fireEvent.click(screen.getByRole('button', { name: 'Newer queries' }));
+    await screen.findByText('49.test');
+    expect(api.request).toHaveBeenLastCalledWith('query-log/list', 'POST', expect.objectContaining({ before_id: 102, limit: 51 }));
+    fireEvent.click(screen.getByRole('button', { name: 'Latest queries' }));
+    await screen.findByText('example.test');
+    expect(api.request).toHaveBeenLastCalledWith('query-log/list', 'POST', expect.objectContaining({ before_id: null, limit: 50 }));
+  });
+
   it('pauses while a detail card is open and shows a pill that inserts on click', async () => {
     const { socket } = await mount();
     fireEvent.pointerEnter(detailButton('example.test'), { pointerType: 'mouse' });
@@ -404,6 +420,24 @@ describe('LogsPage live updates', () => {
 describe('LogsPage detail card', () => {
   beforeEach(() => localStorage.setItem(STORAGE_KEYS.logRefresh, '3'));
   afterEach(() => localStorage.clear());
+
+  it('steps through slowest-first results while holding live queries, then searches from the selected row', async () => {
+    const { api, socket } = await mount(() => page([entry, { ...row(41, 'slow.test'), duration_ms: 53 }]));
+    const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+    click('Slowest on page first');
+    expect(document.querySelector('.log-row .log-name')?.textContent).toBe('slow.test');
+    act(() => socket.push({ type: 'entries', entries: [row(43, 'later.test')], cursor: 43, more: false }));
+    expect(tableRow('later.test')).toBeUndefined();
+    fireEvent.click(detailButton('slow.test'));
+    click('Next query');
+    expect(card()?.textContent).toContain('example.test');
+    fireEvent.keyDown(card()!, { key: 'ArrowLeft' });
+    expect(card()?.textContent).toContain('slow.test');
+    click('Filter by name');
+    await waitFor(() => expect(card()).toBeNull());
+    expect(api.request).toHaveBeenLastCalledWith('query-log/list', 'POST', expect.objectContaining({ search: 'slow.test', before_id: null }));
+    expect(document.activeElement).toBe(screen.getByRole('searchbox'));
+  });
 
   it('opens on hover after a delay, stays while the pointer is inside, and closes after leaving', async () => {
     const { socket } = await mount(() => page([entry, row(41, 'second.test')]));

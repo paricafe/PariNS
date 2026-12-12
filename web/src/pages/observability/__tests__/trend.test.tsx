@@ -43,12 +43,60 @@ describe('TrendChart hover', () => {
     expect(document.querySelector('.trend-cursor')).toBeNull();
   });
 
+  it('allows a tap just inside a gap to select a nearby endpoint', () => {
+    const { svg } = mount();
+    fireEvent.pointerDown(svg, { clientX: xFor(49) + 5, pointerType: 'touch' });
+    expect(tip()?.textContent).toMatch(/Queries\/s\s*2/);
+    fireEvent.pointerDown(svg, { clientX: xFor(40), pointerType: 'touch' });
+    expect(tip()?.textContent).toContain("wasn't running");
+  });
+
   it('shows on tap without following touch moves', () => {
     const { svg } = mount();
     fireEvent.pointerMove(svg, { clientX: xFor(29), pointerType: 'touch' });
     expect(tip()).toBeNull();
     fireEvent.pointerDown(svg, { clientX: xFor(29), pointerType: 'touch' });
     expect(tip()?.textContent).toMatch(/Queries\/s\s*4/);
+    fireEvent.pointerDown(svg, { clientX: xFor(29), pointerType: 'touch' });
+    expect(tip()).toBeNull();
+  });
+
+  it('does not snap unsampled portions of the time window to a distant point', () => {
+    const { svg } = mount();
+    fireEvent.pointerMove(svg, { clientX: xFor(58), pointerType: 'mouse' });
+    expect(tip()).toBeNull();
+    fireEvent.pointerMove(svg, { clientX: xFor(5), pointerType: 'mouse' });
+    expect(tip()).toBeNull();
+  });
+
+  it('keeps low rates legible on the scale, in the tooltip and in the peak', () => {
+    render(<TrendChart samples={[sample(2, 0), sample(1, 1)]} hours={1} end={now} language="en" />);
+    expect(screen.getByText('0.02')).toBeTruthy();
+    expect(screen.getByText('Peak 0.0167 queries/s')).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole('group'), { key: 'End' });
+    expect(tip()?.textContent).toContain('0.0167');
+    expect(tip()?.textContent).toContain('0.00417');
+  });
+
+  it('rescales around the remaining series and retains its identity', () => {
+    render(<TrendChart samples={samples} hours={1} end={now} language="en" hiddenSeries={['requests', 'cache_hits']} />);
+    fireEvent.keyDown(screen.getByRole('group'), { key: 'End' });
+    expect(tip()?.textContent).toMatch(/Blocked\/s\s*1/);
+    expect(tip()?.textContent).not.toContain('Queries/s');
+    expect(screen.getByText('Blocked/s · Peak 1')).toBeTruthy();
+    expect(document.querySelectorAll('.trend-cursor circle')).toHaveLength(1);
+    expect(document.querySelector('[data-trace="blocked"]')).toBeTruthy();
+    expect(document.querySelector('[data-trace="requests"]')).toBeNull();
+    expect(document.querySelector('.trend-cursor circle')?.getAttribute('cy')).toBe('30');
+  });
+
+  it('does not claim service downtime when the sampling epoch changed', () => {
+    render(<TrendChart samples={[sample(2, 12), { ...sample(1, 3), totals_epoch: 2 }]} hours={1} end={now} language="en" />);
+    const chart = screen.getByRole('group');
+    fireEvent.keyDown(chart, { key: 'Home' });
+    fireEvent.keyDown(chart, { key: 'ArrowRight' });
+    expect(tip()?.textContent).toContain('Sampling was interrupted');
+    expect(document.querySelector('.trend-area')?.getAttribute('d')).toBe('');
   });
 
   it('moves between points with the arrow keys and hides on Escape', () => {

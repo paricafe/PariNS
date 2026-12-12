@@ -23,16 +23,23 @@ function place(card: HTMLElement, anchor: HTMLElement) {
   });
 }
 
-export function DetailPopover({ id, label, anchor, focus, onClose, onPointerEnter, onPointerLeave, onPointerDown, onKeyDown, children }: {
+export function DetailPopover({ id, label, anchor, focus, toolbar, onClose, onPointerEnter, onPointerLeave, onPointerDown, onKeyDown, children }: {
   id: string; label: string; anchor: HTMLElement; focus: boolean; children: ReactNode;
+  toolbar: ReactNode;
   onClose?: () => void;
-  onPointerEnter(event: PointerEvent): void; onPointerLeave(event: PointerEvent): void; onPointerDown(): void; onKeyDown(event: KeyboardEvent<HTMLElement>): void;
+  onPointerEnter(event: PointerEvent): void; onPointerLeave(event: PointerEvent): void; onPointerDown(event: PointerEvent): void; onKeyDown(event: KeyboardEvent<HTMLElement>): void;
 }) {
   const reduced = useReducedMotion();
   const card = useRef<HTMLDivElement>(null);
   const body = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => { if (focus) body.current?.focus(); }, [focus]);
+  const pinned = Boolean(toolbar);
   useLayoutEffect(() => {
+    if (!body.current) return;
+    body.current.scrollTop = 0;
+    if (focus) body.current.focus({ preventScroll: true });
+  }, [focus, id]);
+  useLayoutEffect(() => {
+    if (pinned) return;
     const update = () => { if (card.current) place(card.current, anchor); };
     const resize = () => {
       if (anchor.getClientRects().length === 0) onClose?.();
@@ -42,11 +49,12 @@ export function DetailPopover({ id, label, anchor, focus, onClose, onPointerEnte
     window.addEventListener('scroll', update, true);
     window.addEventListener('resize', resize);
     return () => { window.removeEventListener('scroll', update, true); window.removeEventListener('resize', resize); };
-  }, [anchor, onClose]);
-  return createPortal(<motion.div ref={card} id={id} role="dialog" aria-label={label} className="popover log-popover"
+  }, [anchor, onClose, pinned]);
+  return createPortal(<motion.div key={pinned ? 'pinned' : 'preview'} ref={card} id={id} role="dialog" aria-label={label} className="popover log-popover" data-pinned={pinned || undefined}
     onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave} onPointerDown={onPointerDown} onKeyDown={onKeyDown}
     initial={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.94 }} animate={{ opacity: 1, scale: 1 }}
     exit={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.97 }} transition={reduced ? { duration: 0.12 } : SPRING_IOS_FAST}>
+    {toolbar}
     <div ref={body} tabIndex={-1} className="log-popover-body">{children}</div>
   </motion.div>, document.body);
 }

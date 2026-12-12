@@ -1,0 +1,14 @@
+.trend-chart .trend-svg { cursor: crosshair; user-select: none; }
+.trend-chart .trend-gap { fill-opacity: .72; }
+.trend-chart .trend-gap[data-active] { fill-opacity: 1; }
+.trend-chart > .trend-tip {
+  padding: 10px 12px;
+  background: var(--surface-strong);
+  border: 1px solid var(--edge);
+  box-shadow: var(--shadow-lift);
+  overflow-wrap: anywhere;
+}
+.trend-chart .trend-tip dl { gap: 4px; }
+.trend-chart .trend-tip dl > div { flex-wrap: wrap; gap: 2px 12px; }
+.trend-chart .trend-tip dd { margin-inline-start: auto; }
+.trend-chart .trend-peak { font-variant-numeric: tabular-nums; }

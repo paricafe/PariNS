@@ -14,16 +14,24 @@
 }
 
 .observability-meter::-webkit-meter-optimum-value {
-  background: linear-gradient(90deg, var(--primary), var(--primary-2));
+  background: var(--primary);
   border-radius: 999px;
 }
 
 .observability-meter::-moz-meter-bar {
-  background: linear-gradient(90deg, var(--primary), var(--primary-2));
+  background: var(--primary);
   border-radius: 999px;
 }
 
-.beui-tabs.trend-range { flex-wrap: wrap; overflow: visible; border-radius: 18px; }
+.beui-tabs.trend-range { flex-wrap: wrap; overflow: visible; }
+.beui-tabs.trend-range .beui-tab { padding: 4px 10px; min-height: 29px; }
+@media (max-width: 520px) {
+  .trend-range { width: 100%; }
+  .beui-tabs.trend-range .beui-tab { flex: 1 1 auto; font-size: 12px; padding: 5px; min-height: 36px; }
+}
+@media (max-width: 390px) {
+  .beui-tabs.trend-range { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .trend-chart { position: relative; border-radius: var(--radius-sm); }
 .trend-chart:focus-visible { outline: 2px solid var(--focus); outline-offset: 4px; }
 .trend-cursor line { stroke: currentColor; stroke-opacity: .35; stroke-dasharray: 3 3; }
@@ -44,35 +52,3 @@
 .trend-tip [data-series="1"] dt::before { border-top: 2.5px dashed var(--primary-2); }
 .trend-tip [data-series="2"] dt::before { border-top: 2.5px dotted var(--danger); }
 .trend-tip dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: 600; }
-
-.log-filter-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
-.log-live-controls { align-items: center; }
-.log-live-note { margin: 0; }
-.log-list-top { scroll-margin-top: 80px; }
-.log-new-wrap { position: sticky; top: 76px; z-index: 3; display: flex; justify-content: center; height: 0; overflow: visible; }
-.log-new-pill {
-  border: 1px solid var(--edge-soft); border-radius: 999px; padding: 6px 14px; min-height: 32px;
-  font: inherit; font-size: 13px; font-weight: 600; cursor: pointer;
-  color: var(--on-primary); background: var(--primary); box-shadow: var(--shadow-lift);
-  animation: fade-in .2s var(--ease-out) both;
-}
-.log-new-pill:hover { filter: brightness(1.08); }
-.log-table, .log-cards { overflow-anchor: none; }
-.log-cell > span { display: block; }
-.log-cell > .badge { display: inline-flex; margin-bottom: 2px; }
-.log-card-head .log-name, .log-card-head .muted { display: block; }
-.log-detail-cell { width: 1%; }
-.log-detail-button { width: 34px; min-height: 34px; padding: 0; color: var(--link); }
-@media (pointer: coarse) { .log-detail-button { width: 42px; min-height: 42px; } }
-.log-detail-button[aria-expanded="true"] { background: var(--hover); }
-.log-row[data-open] > td { background: var(--hover); }
-.popover.log-popover { position: fixed; top: auto; left: auto; display: flex; flex-direction: column; max-width: none; padding: 0; }
-.log-popover-body { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 14px 16px; border-radius: inherit; outline: none; }
-.log-popover .log-detail { gap: 16px; }
-.log-popover .log-detail-row { grid-template-columns: 7.5rem minmax(0, 1fr); }
-.log-row[data-enter] > td { animation: log-insert-cell .36s var(--ease-out) backwards; }
-.log-row[data-enter] .log-cell { overflow: hidden; animation: log-insert .36s var(--ease-out) backwards; }
-.log-card[data-enter] { overflow: hidden; animation: log-insert-card .36s var(--ease-out) backwards; }
-@keyframes log-insert-cell { from { padding-block: 0; border-bottom-color: transparent; } }
-@keyframes log-insert { from { max-height: 0; opacity: 0; transform: translateY(-6px); } to { max-height: 6rem; opacity: 1; transform: none; } }
-@keyframes log-insert-card { from { max-height: 0; padding-block: 0; opacity: 0; transform: translateY(-6px); } to { max-height: 12rem; opacity: 1; transform: none; } }

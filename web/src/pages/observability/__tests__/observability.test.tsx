@@ -95,6 +95,25 @@ describe("observability data math", () => {
 });
 
 describe("OverviewPage", () => {
+  it("keeps one trend visible and opens the requested log scope without reloading stats", async () => {
+    const api = fakeApi((path) => path === "status" ? status : stats);
+    const open = vi.fn();
+    render(<OverviewPage api={api} language="en" onOpenDns={() => {}} onOpenLogs={open} />);
+    await screen.findByText("100");
+    const series = (name: string) => screen.getByRole("button", { name }) as HTMLButtonElement;
+    fireEvent.click(series("Queries"));
+    fireEvent.click(series("Cache hits"));
+    expect(series("Blocked").disabled).toBe(true);
+    fireEvent.click(series("Queries"));
+    expect(series("Blocked").disabled).toBe(false);
+    expect(series("Cache hits").getAttribute("aria-pressed")).toBe("false");
+    expect(api.request).toHaveBeenCalledTimes(2);
+    fireEvent.click(series("View blocked queries"));
+    expect(open).toHaveBeenLastCalledWith(true);
+    fireEvent.click(series("View query log"));
+    expect(open).toHaveBeenLastCalledWith(false);
+  });
+
   it.each(['starting', 'stopping'] as const)('shows the %s phase before interpreting the runtime health sample', async (phase) => {
     const changing = { ...status, lifecycle_phase: phase, running: false, dns_health: { ...status.dns_health, ready: false } };
     render(<OverviewPage api={fakeApi((path) => path === 'status' ? changing : stats)} language="en" onOpenDns={() => {}} />);
@@ -255,6 +274,29 @@ describe("OverviewPage", () => {
 });
 
 describe("LogsPage", () => {
+  it('keeps a cursor history, resets it on filtering, and distinguishes stored totals from page sizes', async () => {
+    const api = fakeApi((_, body) => {
+      const { before_id } = body as { before_id: number | null };
+      const id = (before_id ?? 4) - 1;
+      return { page: { log_epoch: 3, storage, enabled: true, total: 1400, entries: [{ ...entry, id, name: id + '.test' }], next_cursor: id > 1 ? id : null } };
+    });
+    render(<LogsPage api={api} initialBlocked language="en" onOpenSettings={() => {}} />);
+    await screen.findByText('3.test');
+    expect(api.request).toHaveBeenCalledWith('query-log/list', 'POST', expect.objectContaining({ status: 'blocked' }));
+    expect(screen.queryByText(/1,400/)).toBeNull();
+    const click = (name: RegExp) => fireEvent.click(screen.getByRole('button', { name }));
+    click(/Older queries/);
+    await screen.findByText('2.test');
+    click(/Older queries/);
+    await screen.findByText('1.test');
+    click(/Newer queries/);
+    await screen.findByText('2.test');
+    click(/Clear filters/);
+    await screen.findByText('3.test');
+    expect(screen.queryByRole('button', { name: 'Newer queries' })).toBeNull();
+    expect(screen.getByText(/1,400 stored/)).toBeTruthy();
+  });
+
   it('resets cursors for cache filters and ignores late pages while keeping current content', async () => {
     let finishOld!: (value: unknown) => void;
     const page = (entries: LogEntry[]) => ({ page: { log_epoch: 3, storage, enabled: true, total: 2, entries, next_cursor: 20 } });

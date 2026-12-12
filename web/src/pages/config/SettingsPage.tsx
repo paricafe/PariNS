@@ -17,6 +17,7 @@ import { Menu, Select } from '../../components/Popover';
 import { useBanner } from '../../components/Banner';
 import { useConfirm } from '../../components/ConfirmProvider';
 import { transportChangeText } from '../../components/TransportHint';
+import { CacheMeters } from '../observability/CacheMeters';
 import { StorageTools } from './StorageTools';
 import { SecurityRuntime } from './SecurityRuntime';
 import { DohRuntimeRow } from './DohRuntime';
@@ -239,10 +240,7 @@ function CacheUsage({ language }: { language: Language }) {
       <h2 id="cache-usage-title" className="group-title">{t('usageTitle')}</h2>
       <div className="grouped">
         {!cache ? <div className="row"><span className="muted">{t('statsUnavailable')}</span></div> : <>
-          <div className="usage-meters">{([['entryBudget', cache.entries, cache.max_entries, formatNumber(cache.entries, language), formatNumber(cache.max_entries, language)],
-            ['byteBudget', cache.bytes, cache.max_bytes, formatBytes(cache.bytes, language), formatBytes(cache.max_bytes, language)]] as const).map(([key, used, max, usedText, maxText]) =>
-            <div className="usage-meter" key={key}><span className="small muted">{t(key)}</span><strong className="num">{usedText} <span className="muted">/ {maxText}</span></strong>
-              <div className="usage-track" role="meter" aria-valuemin={0} aria-valuemax={max || 1} aria-valuenow={used} aria-label={t(key)}><i style={{ transform: `scaleX(${max ? Math.min(1, used / max) : 0})` }} /></div></div>)}</div>
+          <CacheMeters cache={cache} language={language} />
           <div className="row" data-layout="inline"><div className="row-label"><span>{translate('shell.hitRate', language)}</span><InfoTip text={translate('shell.hitRateHelp', language)} label={translate('shell.about', language, { label: translate('shell.hitRate', language) })} /></div>
             <div className="row-control"><span className="row-value num">{hitRate === null ? '—' : `${formatNumber(hitRate, language, { maximumFractionDigits: 1 })}%`}</span></div>
             {lookups && <small className="row-note">{translate('shell.cacheLookups', language, { hits: count(lookups.hits), stale: count(lookups.stale), joined: count(lookups.joined), misses: count(lookups.misses) })}</small>}</div>

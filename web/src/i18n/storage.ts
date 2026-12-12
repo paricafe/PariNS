@@ -42,7 +42,6 @@ export const storageMessages = {
   stale: ['过期命中', 'Stale hit'],
   non_cached: ['非缓存', 'Not from cache'],
   cacheFilter: ['答案来源', 'Answer source'],
-  filterPending: ['正在按新条件读取，下方暂时显示之前的结果。', 'Loading your new filter; the previous results are shown for now.'],
   hour1: ['最近 1 小时', 'Last hour'],
   hour24: ['最近 24 小时', 'Last 24 hours'],
   day7: ['最近 7 天', 'Last 7 days'],

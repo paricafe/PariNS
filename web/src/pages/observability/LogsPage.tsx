@@ -1,85 +1,46 @@
-import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent, type PointerEvent } from "react";
 import { AnimatePresence, useReducedMotion } from "motion/react";
 import { StaleRequest, type ApiClient } from "../../session/client";
 import { formatDate, formatNumber, presentIssue, translate, type Language } from "../../i18n";
 import { toConfigIssue, type ConfigIssue } from "../../config/context";
 import { pathLabel, statusLabel, type CacheFilter, type LogEntry, type LogFilter, type LogListResponse } from "./logs";
 import { LiveLogClient, saveLiveInterval, storedLiveInterval, type LiveInterval, type LiveLogState, type LiveStatus, type LiveSubscription } from "./live";
-import "./observability.css";
+import "./logs.css";
 import { Drawer } from '../../components/beui';
 import { isUnknownStorageMutation } from './storage';
-import { decisionLabel, diagnosticLabel, scopeNote } from './diagnostics';
-import { UpstreamAttempts } from './TransportDiagnostics';
-import { CloudOff, Inbox, Info, RefreshCw, Search, Settings2 } from 'lucide-react';
+import { LogDetail } from './LogDetail';
+import { ArrowDownWideNarrow, ArrowLeft, ArrowRight, ArrowUpToLine, ChevronDown, ChevronRight, ChevronUp, CloudOff, Inbox, RefreshCw, Search, Settings2, Trash2, X } from 'lucide-react';
 import { Select } from '../../components/Popover';
 import { Segmented } from '../../components/Segmented';
 import { DetailPopover } from './DetailPopover';
-import { InfoTip } from '../../components/InfoTip';
 import { useAutoConfirm } from '../../components/useAutoConfirm';
 
 export interface LogsPageProps {
   api: ApiClient;
   language: Language;
   onOpenSettings: () => void;
+  initialBlocked?: boolean;
   sourceNames?: Readonly<Record<string, string>>;
-}
-
-function DetailRow({ label, children }: { label: string; children: ReactNode }) {
-  return <div className="log-detail-row">
-    <dt>{label}</dt><dd>{children}</dd>
-  </div>;
-}
-
-function LogDetail({ entry, language, sourceNames }: { entry: LogEntry; language: Language; sourceNames: Readonly<Record<string, string>> }) {
-  const id = useId();
-  const none = translate("views.none", language);
-  const answer = entry.answer.map((record) => `${record.name} ${record.ttl} ${record.record_type} ${record.data}`).join("\n");
-  return <div className="log-detail">
-    <section aria-labelledby={`${id}-summary`}><h3 id={`${id}-summary`}>{translate("views.query", language)}</h3>
-      <dl>
-        <DetailRow label={translate("views.time", language)}>{formatDate(entry.time_ms, language, { dateStyle: "medium", timeStyle: "medium" })}</DetailRow>
-        <DetailRow label={translate("views.name", language)}>{entry.name || translate("views.unreadableQuery", language)}</DetailRow>
-        <DetailRow label={translate("views.inspectQtype", language)}>{entry.qtype || "—"}</DetailRow>
-        <DetailRow label={translate("views.client", language)}>{entry.client}</DetailRow>
-        <DetailRow label={translate("views.transport", language)}>{entry.transport}</DetailRow>
-      </dl></section>
-    <section aria-labelledby={`${id}-process`}><h3 id={`${id}-process`}>{translate("views.path", language)}</h3>
-      <dl>
-        <DetailRow label={translate("ui.result", language)}>{translate(statusLabel(entry.status), language)}</DetailRow>
-        {entry.block && <>
-          <DetailRow label={translate("subscriptions.witness", language)}><code>{entry.block.rule}</code></DetailRow>
-          <DetailRow label={translate("views.blockSource", language)}>{entry.block.source_id === null ? translate("subscriptions.local", language) : sourceNames[entry.block.source_id] || entry.block.source_id}</DetailRow>
-          <DetailRow label={translate("settings.filter.block_response.label", language)}>{translate(`settings.filter.block_response.${entry.block.response}`, language)}</DetailRow>
-        </>}
-        <DetailRow label={translate("views.path", language)}>{translate(pathLabel(entry.cache), language)}</DetailRow>
-        <DetailRow label={translate('reliability.lookup', language)}>{decisionLabel('lookup', entry.cache_lookup, language)}</DetailRow>
-        <DetailRow label={translate('reliability.store', language)}>{decisionLabel('store', entry.cache_store, language)}</DetailRow>
-        <DetailRow label={translate('reliability.cacheScope', language)}>{entry.cache_scope ? <>{scopeNote(entry.cache_scope, language)} <InfoTip text={entry.cache_scope} label={translate('reliability.rawScope', language)} /></> : none}</DetailRow>
-        <DetailRow label={translate("views.upstream", language)}>{entry.upstream || none}</DetailRow>
-        <DetailRow label={translate('reliability.relation', language)}>{entry.upstream_relation ? diagnosticLabel(`relation_${entry.upstream_relation}`, language) : none}</DetailRow>
-        {entry.failure_stage && <DetailRow label={translate('reliability.operationFailure', language)}>{diagnosticLabel(`stage_${entry.failure_stage}`, language)}{entry.failure_reason && ` · ${diagnosticLabel(`upstream_reason_${entry.failure_reason}`, language)}`}</DetailRow>}
-        <DetailRow label={translate("views.rcode", language)}>{entry.rcode || translate("views.noResponse", language)}</DetailRow>
-        <DetailRow label={translate("views.duration", language)}>{formatNumber(entry.duration_ms, language, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ms</DetailRow>
-      </dl></section>
-    {entry.upstream_attempts && <UpstreamAttempts trace={{ attempts: entry.upstream_attempts, omitted: entry.upstream_attempts_omitted ?? 0 }} language={language} />}
-    <section aria-labelledby={`${id}-dns`}><h3 id={`${id}-dns`}>{translate("views.ecsAndFlags", language)}</h3>
-      <dl>
-        <DetailRow label={translate("views.incomingEcs", language)}>{entry.incoming_ecs || none}</DetailRow>
-        <DetailRow label={translate("views.outgoingEcs", language)}>{entry.outgoing_ecs || none}</DetailRow>
-        <DetailRow label={translate("views.flags", language)}><span className="mono small">EDNS={Number(entry.edns)} · DO={Number(entry.dnssec_ok)} · CD={Number(entry.checking_disabled)} · RD={Number(entry.recursion_desired)}</span></DetailRow>
-      </dl></section>
-    <section aria-labelledby={`${id}-answers`}><h3 id={`${id}-answers`}>{translate("views.answers", language)}</h3>
-      <pre className="log-answers">{answer || translate("views.noAnswers", language)}</pre>
-      {entry.answer_truncated && <p className="muted small">{translate("views.answerTruncated", language)}</p>}
-    </section>
-  </div>;
 }
 
 const PAGE_SIZE = 50;
 const MAX_ROWS = 200;
+const MAX_PAGE_SIZE = 100;
 const HOVER_DELAY_MS = 150;
 const detailId = (id: number) => `log-detail-${id}`;
 const intervals = ['manual', '1', '3', '5', '10'] as const;
+
+interface LogCursor { before: number; limit: number }
+
+// Live inserts can grow the head beyond the API page size. Anchor each slice before leaving it.
+function headCursors(entries: readonly LogEntry[]): LogCursor[] {
+  const cursors: LogCursor[] = [];
+  for (let end = entries.length; end > 0; end -= MAX_PAGE_SIZE) {
+    const start = Math.max(0, end - MAX_PAGE_SIZE);
+    cursors.unshift({ before: entries[start].id + 1, limit: end - start });
+  }
+  return cursors;
+}
 
 interface Pending { entries: LogEntry[]; count: number; overflow: boolean; more: boolean }
 const noPending: Pending = { entries: [], count: 0, overflow: false, more: false };
@@ -89,13 +50,16 @@ const isFiltered = (filter: LogFilter) => filter.search !== '' || filter.status 
 const liveFilter = (filter: LogFilter) => ({ search: filter.search || null, status: filter.status, cache: filter.cache });
 const newest = (entries: readonly LogEntry[]) => entries.reduce((max, entry) => Math.max(max, entry.id), 0);
 
-export function LogsPage({ api, language, onOpenSettings, sourceNames = {} }: LogsPageProps) {
+export function LogsPage({ api, language, onOpenSettings, initialBlocked = false, sourceNames = {} }: LogsPageProps) {
   const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState("");
-  const [applied, setApplied] = useState<LogFilter>({ search: "", status: null, cache: null });
+  const [statusFilter, setStatusFilter] = useState(initialBlocked ? "blocked" : "");
+  const [applied, setApplied] = useState<LogFilter>({ search: "", status: statusFilter || null, cache: null });
   const appliedRef = useRef<LogFilter>(applied);
   const [result, setResult] = useState<LogListResponse | null>(null);
-  const [atHead, setAtHead] = useState(true);
+  const [cursors, setCursors] = useState<LogCursor[]>([]);
+  const atHead = cursors.length === 0;
+  const [slowest, setSlowest] = useState(false);
+  const searchBox = useRef<HTMLInputElement>(null);
   const [updated, setUpdated] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
   const [failure, setFailure] = useState<ConfigIssue | null>(null);
@@ -123,10 +87,14 @@ export function LogsPage({ api, language, onOpenSettings, sourceNames = {} }: Lo
   const reducedMotion = useReducedMotion();
 
   const page = filterPending.current ? null : result?.page ?? null;
-  const entries = page?.entries ?? [];
-  const detailEntry = detail ? entries.find((entry) => entry.id === detail.id) : undefined;
+  const entries = useMemo(() => {
+    const rows = page?.entries ?? [];
+    return slowest ? [...rows].sort((a, b) => b.duration_ms - a.duration_ms) : rows;
+  }, [page, slowest]);
+  const detailIndex = detail ? entries.findIndex((entry) => entry.id === detail.id) : -1;
+  const detailEntry = entries[detailIndex];
   const openId = detailEntry && detail?.anchor.isConnected ? detailEntry.id : null;
-  const paused = openId !== null || !atHead || isFiltered(applied);
+  const paused = openId !== null || !atHead || slowest || isFiltered(applied);
   const view = useRef({ atHead, paused, pending, interval, top: 0 });
   view.current = { atHead, paused, pending, interval, top: newest(entries) };
 
@@ -134,14 +102,14 @@ export function LogsPage({ api, language, onOpenSettings, sourceNames = {} }: Lo
     interval: view.current.interval, cursor: known.current || null, filter: liveFilter(appliedRef.current),
   }), []);
 
-  const load = useCallback(async (before: number | null, filter: LogFilter) => {
+  const load = useCallback(async (before: number | null, filter: LogFilter, history: LogCursor[] = []) => {
     const owner = ++requestId.current;
     setLoading(true);
     setFailure(null);
     try {
-      const next = await api.request<LogListResponse>("query-log/list", "POST", { ...filter, before_id: before, limit: PAGE_SIZE });
+      const next = await api.request<LogListResponse>("query-log/list", "POST", { ...filter, before_id: before, limit: history.at(-1)?.limit ?? PAGE_SIZE });
       if (owner === requestId.current) {
-        setResult(next); setUpdated(Date.now()); setAtHead(before === null); setEnterAfter(Infinity); setLiveLog(null);
+        setResult(next); setUpdated(Date.now()); setCursors(history); setEnterAfter(Infinity); setLiveLog(null);
         epoch.current = next.page.log_epoch;
         if (before === null) {
           filterPending.current = false;
@@ -149,6 +117,7 @@ export function LogsPage({ api, language, onOpenSettings, sourceNames = {} }: Lo
           setPending(noPending);
           client.current?.update(subscription());
         }
+        return true;
       }
     } catch (error) {
       if (owner === requestId.current && !(error instanceof StaleRequest)) setFailure(toConfigIssue(error));
@@ -254,8 +223,8 @@ export function LogsPage({ api, language, onOpenSettings, sourceNames = {} }: Lo
     return unknownEpoch !== null && next.page.log_epoch > unknownEpoch ? true : undefined;
   }, () => { void load(null, appliedRef.current); });
   useEffect(() => {
-    if (openId === null && atHead && !isFiltered(applied) && pending.count) showPending();
-  }, [openId, atHead, applied, pending.count, showPending]);
+    if (!paused && pending.count) showPending();
+  }, [paused, pending.count, showPending]);
   useEffect(() => () => { if (hoverTimer.current) clearTimeout(hoverTimer.current); }, []);
   useEffect(() => { if (detail && openId === null) setDetail(null); }, [detail, openId]);
   useEffect(() => {
@@ -267,13 +236,18 @@ export function LogsPage({ api, language, onOpenSettings, sourceNames = {} }: Lo
       closeDetail(owned(document.activeElement) && !anchor.contains(document.activeElement));
     };
     const key = (event: globalThis.KeyboardEvent) => {
+      if (anchor === document.activeElement && detail.pinned && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+        event.preventDefault();
+        stepDetail(event.key === 'ArrowLeft' ? -1 : 1);
+        return;
+      }
       if (event.key !== 'Escape') return;
       if (owned(document.activeElement)) { event.preventDefault(); closeDetail(true); } else closeDetail(false);
     };
     document.addEventListener('pointerdown', down);
     document.addEventListener('keydown', key);
     return () => { document.removeEventListener('pointerdown', down); document.removeEventListener('keydown', key); };
-  }, [detail]);
+  }, [detail, entries]);
 
   function cancelTimer() {
     if (hoverTimer.current) { clearTimeout(hoverTimer.current); hoverTimer.current = null; }
@@ -311,7 +285,19 @@ export function LogsPage({ api, language, onOpenSettings, sourceNames = {} }: Lo
       },
     };
   }
+  function stepDetail(delta: number) {
+    const entry = entries[detailIndex + delta];
+    const anchor = entry && document.getElementById('log-trigger-' + entry.id);
+    if (!(anchor instanceof HTMLButtonElement)) return;
+    anchor.scrollIntoView?.({ block: 'nearest' });
+    setDetail({ id: entry.id, pinned: true, anchor, keyboard: true });
+  }
   function cardKey(event: KeyboardEvent<HTMLElement>) {
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      event.preventDefault();
+      stepDetail(event.key === 'ArrowLeft' ? -1 : 1);
+      return;
+    }
     if (event.key !== 'Tab') return;
     const focusables = [...event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), [tabindex]:not([tabindex="-1"])')];
     const index = focusables.indexOf(document.activeElement as HTMLElement);
@@ -338,6 +324,28 @@ export function LogsPage({ api, language, onOpenSettings, sourceNames = {} }: Lo
     closeDetail(false);
     setNotice("");
     void load(null, filter);
+  }
+
+  function filterBy(term: string) {
+    setSearch(term);
+    setStatusFilter(applied.status ?? '');
+    applyFilter({ ...applied, search: term });
+    searchBox.current?.focus();
+    searchBox.current?.scrollIntoView?.({ block: 'center' });
+  }
+
+  async function navigatePage(history: LogCursor[]) {
+    closeDetail(false);
+    if (await load(history.at(-1)?.before ?? null, applied, history)) {
+      listTop.current?.focus({ preventScroll: true });
+      listTop.current?.scrollIntoView?.({ block: 'start' });
+    }
+  }
+
+  function olderPage() {
+    if (page?.next_cursor == null) return;
+    const history = atHead ? headCursors(page.entries) : cursors;
+    void navigatePage([...history, { before: page.next_cursor, limit: PAGE_SIZE }]);
   }
 
   function refreshNow() {
@@ -378,12 +386,13 @@ export function LogsPage({ api, language, onOpenSettings, sourceNames = {} }: Lo
     } finally { setClearing(false); }
   }
 
+  const t = (key: string, params?: Record<string, string | number>) => translate(key, language, params);
   const statuses = ["", "success", "blocked", "error", "dropped"] as const;
-  const queryName = (entry: LogEntry) => entry.name || translate("views.unreadableQuery", language);
   const liveMessage = liveStopped ? 'views.liveStopped'
     : liveStatus === 'reconnecting' ? 'views.liveReconnecting'
       : liveLog?.log === 'unavailable' ? 'views.liveUnavailable' : liveLog?.log === 'checking' ? 'views.liveChecking'
-        : interval !== null && isFiltered(applied) ? 'views.liveFilterPaused' : null;
+        : interval !== null && isFiltered(applied) ? 'views.liveFilterPaused'
+          : interval !== null && slowest ? 'views.liveSorted' : null;
   const hasFilters = isFiltered(applied) || search.trim() !== '' || statusFilter !== '';
   const clearFilters = () => {
     setSearch('');
@@ -391,45 +400,55 @@ export function LogsPage({ api, language, onOpenSettings, sourceNames = {} }: Lo
     if (isFiltered(appliedRef.current)) applyFilter({ search: '', status: null, cache: null });
   };
   const disabled = (page && !page.enabled) || liveLog?.log === 'disabled';
-  const detailButton = (id: number) => <button type="button" className="icon-button log-detail-button" aria-label={translate("views.queryDetails", language)}
-    aria-haspopup="dialog" aria-expanded={openId === id} aria-controls={openId === id ? detailId(id) : undefined} {...detailEvents(id)}>
-    <Info size={17} aria-hidden="true" /></button>;
-    return <div className="page-stack logs-page">
+  const cacheOptions = ['all', 'cached', 'fresh', 'stale', 'non_cached'].map((cache) => ({
+    value: cache, label: t('storage.' + (cache === 'all' ? 'cacheAll' : cache)),
+  }));
+  const chooseCache = (cache: string) => applyFilter({ search: search.trim(), status: statusFilter || null, cache: cache === 'all' ? null : cache as CacheFilter });
+  const maxDuration = Math.max(0, ...entries.map((entry) => entry.duration_ms));
+  const clock = useMemo(() => new Intl.DateTimeFormat(language, { hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3, hourCycle: 'h23' }), [language]);
+  const date = useMemo(() => new Intl.DateTimeFormat(language, { dateStyle: 'short' }), [language]);
+  const milliseconds = useMemo(() => new Intl.NumberFormat(language, { minimumFractionDigits: 2, maximumFractionDigits: 2 }), [language]);
+
+  return <div className="page-stack logs-page">
     <header className="page-head log-head large-title">
-      <div><h1>{translate("ui.logs", language)}</h1></div>
-      <button type="button" onClick={onOpenSettings} className="button secondary"><Settings2 size={16} aria-hidden="true" />{translate("ui.logSettings", language)}</button>
+      <div><h1>{t("ui.logs")}</h1></div>
+      <div className="button-group">
+        <button type="button" onClick={() => result && setConfirmation({ epoch: result.page.log_epoch })} disabled={!page?.total || clearing || unknownEpoch !== null}
+          className="button quiet clear-log" aria-label={t('ui.clearLogs')} title={t('ui.clearLogs')}><Trash2 size={15} aria-hidden="true" /><span>{t("ui.clearLogs")}</span></button>
+        <button type="button" onClick={onOpenSettings} className="button secondary"><Settings2 size={16} aria-hidden="true" />{t("ui.logSettings")}</button>
+      </div>
     </header>
 
-    <div className="log-controls">
-      <form onSubmit={submitFilter} className="panel log-filter">
-        <label className="field"><span>{translate("ui.logSearch", language)}</span>
-          <span className="search-input"><Search size={16} aria-hidden="true" /><input value={search} maxLength={256} onChange={(event) => setSearch(event.target.value)} type="search" autoComplete="off" placeholder={translate("ui.logSearchPlaceholder", language)} /></span></label>
-        <div className="field"><span>{translate("ui.result", language)}</span>
-          <Select label={translate("ui.result", language)} value={statusFilter} onChange={setStatusFilter}
-            options={statuses.map((status) => ({ value: status, label: translate(status ? `ui.${status}` : "ui.allResults", language) }))} /></div>
-        <button type="submit" className="button primary">{translate("ui.filter", language)}</button>
-      </form>
-      <div className="log-filter-bar">
-        <Segmented label={translate('storage.cacheFilter', language)} value={applied.cache ?? 'all'} options={['all', 'cached', 'fresh', 'stale', 'non_cached'].map((cache) => ({ value: cache, label: translate(`storage.${cache === 'all' ? 'cacheAll' : cache}`, language) }))} onChange={(cache) => {
-          const filter = { search: search.trim(), status: statusFilter || null, cache: cache === 'all' ? null : cache as CacheFilter };
-          applyFilter(filter);
-        }} />
-        {hasFilters && <button type="button" className="button quiet" onClick={clearFilters}>{translate('ui.clearFilters', language)}</button>}
+    <form className="log-controls panel" onSubmit={submitFilter}>
+      <label className="search-input"><span className="sr-only">{t("ui.logSearch")}</span><Search size={17} aria-hidden="true" />
+        <input ref={searchBox} value={search} maxLength={256} onChange={(event) => setSearch(event.target.value)} type="search" autoComplete="off" spellCheck={false} placeholder={t("ui.logSearchPlaceholder")} />
+      </label>
+      <Select label={t("ui.result")} value={statusFilter} className="status-select" onChange={setStatusFilter}
+        options={statuses.map((status) => ({ value: status, label: translate(status ? 'ui.' + status : "ui.allResults", language) }))} />
+      <Select label={t('storage.cacheFilter')} className="cache-select" value={applied.cache ?? 'all'}
+        options={cacheOptions.map((item) => item.value === 'all' ? { ...item, label: t('views.allSources') } : item)} onChange={chooseCache} />
+      <button type="submit" className="button primary">{t("ui.filter")}</button>
+      <Segmented className="cache-options" label={t('storage.cacheFilter')} value={applied.cache ?? 'all'} options={cacheOptions} onChange={chooseCache} />
+      <div className="log-order">
+        {hasFilters && <button type="button" className="button quiet" onClick={clearFilters}>{t('ui.clearFilters')}</button>}
+        <button className="sort-duration" type="button" aria-pressed={slowest} onClick={() => setSlowest(!slowest)}>
+          <ArrowDownWideNarrow size={16} aria-hidden="true" />{t('views.pageSlowest')}
+        </button>
       </div>
-    </div>
-    {disabled && <p className="notice">{translate('app.logsDisabled', language)}</p>}
+    </form>
+    {disabled && <p className="notice">{t('app.logsDisabled')}</p>}
 
-    <div className="log-toolbar">
-      <p role="status" className="muted small">{loading ? translate(page ? 'storage.filterPending' : "app.reading", language)
-        : page && updated !== null
-          ? translate("app.logSummary", language, { count: formatNumber(entries.length, language), total: formatNumber(page.total, language), time: formatDate(updated, language, { hour: "2-digit", minute: "2-digit", second: "2-digit" }) })
-          : translate("ui.logsUnread", language)}</p>
+    <div className="log-toolbar" ref={listTop} tabIndex={-1}>
+      <p role="status" className="log-counts muted small">{loading ? t('app.reading')
+        : page && updated !== null ? <>
+          <strong>{t('views.logPageCount', { count: formatNumber(entries.length, language) })}</strong>
+          {!isFiltered(applied) && <span>{t('views.logStored', { total: formatNumber(page.total, language) })}</span>}
+          <span>{t('views.logUpdated', { time: formatDate(updated, language, { timeStyle: 'medium' }) })}</span>
+        </> : t("ui.logsUnread")}</p>
       <div className="button-group log-live-controls">
-        <Segmented className="log-interval" label={translate('views.liveRefresh', language)} value={interval === null ? 'manual' : String(interval)} onChange={chooseInterval}
-          options={intervals.map((value) => ({ value, label: value === 'manual' ? translate('views.liveManual', language) : translate('views.liveSeconds', language, { seconds: value }) }))} />
-        <button type="button" onClick={refreshNow} disabled={loading} className="button secondary"><RefreshCw size={15} aria-hidden="true" className={loading ? 'spin' : undefined} />{translate("ui.refreshLatest", language)}</button>
-        <button type="button" onClick={() => result && setConfirmation({ epoch: result.page.log_epoch })} disabled={!page?.total || clearing || unknownEpoch !== null}
-          className="button danger">{translate("ui.clearLogs", language)}</button>
+        <Segmented className="log-interval" label={t('views.liveRefresh')} value={interval === null ? 'manual' : String(interval)} onChange={chooseInterval}
+          options={intervals.map((value) => ({ value, label: value === 'manual' ? t('views.liveManual') : t('views.liveSeconds', { seconds: value }) }))} />
+        <button type="button" onClick={refreshNow} disabled={loading} aria-label={t('ui.refreshLatest')} title={t('ui.refreshLatest')} className="button secondary"><RefreshCw size={15} aria-hidden="true" className={loading ? 'spin' : undefined} /><span>{t("ui.refreshLatest")}</span></button>
       </div>
     </div>
     {liveMessage && <p role="status" className="muted small log-live-note">{translate(liveMessage, language)}</p>}
@@ -438,7 +457,6 @@ export function LogsPage({ api, language, onOpenSettings, sourceNames = {} }: Lo
     {unknownEpoch !== null && <p role="status" className="notice">{translate(clearCheck.state === 'failed' ? 'app.clearLogsUnknown' : clearCheck.state === 'unresolved' ? 'storage.stillUnknown' : 'shell.confirming', language)}</p>}
     {unknownEpoch !== null && (clearCheck.state === 'failed' || clearCheck.state === 'unresolved') && <button type="button" className="button secondary" disabled={loading} onClick={clearCheck.check}>{translate('storage.checkResult', language)}</button>}
 
-    <div ref={listTop} className="log-list-top" />
     {pending.count > 0 && <div className="log-new-wrap"><button type="button" className="log-new-pill" onClick={revealPending}>
       {pending.count === 1 && !pending.more ? translate('views.newEntriesOne', language) : translate('views.newEntries', language, { count: `${formatNumber(pending.count, language)}${pending.more ? '+' : ''}` })}</button></div>}
 
@@ -446,35 +464,58 @@ export function LogsPage({ api, language, onOpenSettings, sourceNames = {} }: Lo
       ? <div className="panel empty-state" data-tone="bad"><CloudOff size={28} aria-hidden="true" /><p>{translate("app.loadFailed", language)}</p></div>
       : <div className="panel skeleton-stack" aria-hidden="true">{[0, 1, 2, 3, 4].map((index) => <div key={index} className="skeleton" style={{ height: 22 }} />)}</div>)
       : entries.length === 0 ? <div className="panel empty-state"><Inbox size={28} aria-hidden="true" /><p>{translate("views.logsEmpty", language)}</p></div>
-        : <>
-          <div className="log-cards">{entries.map((entry) => <article key={entry.id} className="panel log-card" data-enter={entry.id > enterAfter || undefined}>
-            <div className="log-card-head"><div><span className="mono log-name">{queryName(entry)}</span><span className="muted small">{entry.qtype || "—"} · {formatDate(entry.time_ms, language, { dateStyle: "short", timeStyle: "short" })}</span></div>
-              {detailButton(entry.id)}</div>
-            <p className="muted small log-meta"><span className="badge" data-status={entry.status}>{translate(statusLabel(entry.status), language)}</span> {entry.client} · {translate(pathLabel(entry.cache), language)} · {formatNumber(entry.duration_ms, language, { maximumFractionDigits: 2 })} ms</p>
-          </article>)}</div>
-          <div tabIndex={0} role="region" aria-label={translate("views.logsRegion", language)} className="panel log-table table-scroll">
-            <table className="data-table"><caption className="sr-only">{translate("views.logsCaption", language)}</caption>
-              <thead><tr>
-                {(["time", "query", "clientTransport", "resultPath", "duration"] as const).map((key) => <th key={key} scope="col">{translate(`views.${key}`, language)}</th>)}
-                <th scope="col"><span className="sr-only">{translate("views.details", language)}</span></th>
-              </tr></thead><tbody>{entries.map((entry) => <tr key={entry.id} className="log-row" data-open={openId === entry.id || undefined} data-enter={entry.id > enterAfter || undefined}>
-                <td className="num nowrap"><div className="log-cell">{formatDate(entry.time_ms, language, { dateStyle: "short", timeStyle: "medium" })}</div></td>
-                <td><div className="log-cell"><span className="mono log-name">{queryName(entry)}</span><span className="muted small">{entry.qtype || "—"}</span></div></td>
-                <td><div className="log-cell"><span className="mono">{entry.client}</span><span className="muted small">{entry.transport}</span></div></td>
-                <td><div className="log-cell"><span className="badge" data-status={entry.status}>{translate(statusLabel(entry.status), language)}</span><span className="muted small">{translate(pathLabel(entry.cache), language)}</span></div></td>
-                <td className="num nowrap"><div className="log-cell">{formatNumber(entry.duration_ms, language, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ms</div></td>
-                <td className="log-detail-cell"><div className="log-cell">{detailButton(entry.id)}</div></td>
-              </tr>)}</tbody></table>
-          </div>
-        </>}
-    <AnimatePresence>{detail && detailEntry && openId !== null && <DetailPopover key={detail.id} id={detailId(detail.id)} label={translate("views.queryDetails", language)} anchor={detail.anchor} focus={detail.keyboard} onClose={() => closeDetail(false)}
+        : <div className="panel log-table">
+          <table className="data-table" role="table">
+            <caption className="sr-only">{t(slowest ? 'views.slowestCaption' : 'views.logsCaption')}</caption>
+            <thead><tr>
+              {(['time', 'query', 'logType', 'clientTransport', 'logOutcome', 'path', 'duration'] as const).map((key) =>
+                <th key={key} scope="col" className={'col-' + key}>{t('views.' + key)}</th>)}
+              <th scope="col" className="col-details"><span className="sr-only">{t("views.details")}</span></th>
+            </tr></thead>
+            <tbody>{entries.map((entry) => <tr key={entry.id} className="log-row" data-open={openId === entry.id || undefined} data-enter={entry.id > enterAfter || undefined}
+              onClick={(event) => {
+                if ((event.target as Element).closest('button') || window.getSelection()?.isCollapsed === false) return;
+                event.currentTarget.querySelector('button')?.click();
+              }}>
+              <td className="col-time num" title={date.format(entry.time_ms)}>
+                <time dateTime={new Date(entry.time_ms).toISOString()}>{clock.format(entry.time_ms)}</time>
+                <small>{date.format(entry.time_ms)}</small>
+              </td>
+              <td className="col-query"><span className="mono log-name">{entry.name || t("views.unreadableQuery")}</span></td>
+              <td className="col-logType"><span className="qtype">{entry.qtype || "—"}</span></td>
+              <td className="col-clientTransport"><span className="mono">{entry.client}</span><small>{entry.transport.toUpperCase()}</small></td>
+              <td className="col-logOutcome"><span className="badge" data-status={entry.status}>{t(statusLabel(entry.status))}</span>
+                <small>{entry.rcode || t('views.noResponse')}</small></td>
+              <td className="col-path"><span data-path={entry.cache}>{t(pathLabel(entry.cache))}</span></td>
+              <td className="col-duration num">{milliseconds.format(entry.duration_ms)} ms
+                <span className="log-latency" aria-hidden="true"><i style={{ width: (maxDuration ? entry.duration_ms / maxDuration * 100 : 0) + '%' }} /></span></td>
+              <td className="col-details"><button id={'log-trigger-' + entry.id} type="button" className="icon-button log-detail-button" aria-label={t("views.queryDetails")}
+                aria-haspopup="dialog" aria-expanded={openId === entry.id} aria-controls={openId === entry.id ? detailId(entry.id) : undefined} {...detailEvents(entry.id)}>
+                <ChevronRight size={17} aria-hidden="true" /></button></td>
+            </tr>)}</tbody>
+          </table>
+        </div>}
+    <AnimatePresence>{detail && detailEntry && openId !== null && <DetailPopover id={detailId(detail.id)} label={t("views.queryDetails")} anchor={detail.anchor} focus={detail.keyboard} onClose={() => closeDetail(false)}
+      toolbar={detail.pinned && <div className="detail-toolbar">
+        <strong>{t('views.queryDetails')}</strong>
+        <span className="num muted" aria-label={t('views.logCounter', { current: detailIndex + 1, count: entries.length })}>{detailIndex + 1} / {entries.length}</span>
+        <button type="button" className="icon-button" disabled={detailIndex === 0} onClick={() => stepDetail(-1)} aria-label={t('views.previousEntry')} title={t('views.previousEntry')}><ChevronUp size={18} /></button>
+        <button type="button" className="icon-button" disabled={detailIndex === entries.length - 1} onClick={() => stepDetail(1)} aria-label={t('views.nextEntry')} title={t('views.nextEntry')}><ChevronDown size={18} /></button>
+        <button type="button" className="icon-button" onClick={() => closeDetail(true)} aria-label={t('ui.closeDialog')}><X size={18} /></button>
+      </div>}
       onPointerEnter={(event) => { if (event.pointerType === 'mouse') cancelTimer(); }} onPointerLeave={hoverClose}
-      onPointerDown={() => setDetail((current) => current && { ...current, pinned: true })} onKeyDown={cardKey}>
-      <LogDetail entry={detailEntry} language={language} sourceNames={sourceNames} />
+      onPointerDown={(event) => {
+        if (!detail.pinned && !(event.target as Element).closest('button')) setDetail((current) => current && { ...current, pinned: true });
+      }} onKeyDown={cardKey}>
+      <LogDetail entry={detailEntry} language={language} sourceNames={sourceNames} onFilter={filterBy} />
     </DetailPopover>}</AnimatePresence>
 
-    {page?.next_cursor && <button type="button" onClick={() => void load(page.next_cursor, applied)} disabled={loading}
-      className="button secondary load-more">{translate("ui.earlier", language)}</button>}
+    {page && (page.next_cursor !== null || !atHead) && <nav className="log-pagination" aria-label={t('views.logPages')}>
+      {!atHead && <button type="button" className="button quiet" onClick={() => void navigatePage([])} disabled={loading}><ArrowUpToLine size={15} />{t('views.latestPage')}</button>}
+      {cursors.length > 1 && <button type="button" className="button secondary" onClick={() => void navigatePage(cursors.slice(0, -1))} disabled={loading}><ArrowLeft size={15} />{t('views.newer')}</button>}
+      {page.next_cursor !== null && <button type="button" onClick={olderPage} disabled={loading}
+        className="button secondary">{t("ui.earlier")}<ArrowRight size={15} /></button>}
+    </nav>}
 
     <Drawer open={confirmation !== null} variant="sheet" title={translate('app.clearLogsTitle', language)} closeLabel={translate('ui.closeDialog', language)} onClose={() => setConfirmation(null)}>
       <p id="log-clear-help" className="sheet-message muted">{translate("storage.confirmLogs", language)}</p>

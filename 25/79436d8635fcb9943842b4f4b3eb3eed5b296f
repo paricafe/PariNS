@@ -1,0 +1,50 @@
+CHANGELOG.md
+  d361ba6f7d491761 5-29
+.agents/skills/verify-parins/features/cli-check-and-file-mode.md
+  d361ba6f7d491761 21
+scripts/bootstrap.sh
+  d361ba6f7d491761 9-10,38
+Cargo.toml
+  d361ba6f7d491761 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.2.8-ntes.10",
+  "base_commit_sha": "2579436d8635fcb9943842b4f4b3eb3eed5b296f",
+  "prompts": {
+    "d361ba6f7d491761": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2699f-4061-7d22-8621-4dce8d355ee3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Natsuki-Kaede",
+      "messages": [],
+      "total_additions": 30,
+      "total_deletions": 5,
+      "accepted_lines": 30,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "scripts/bootstrap.sh": {
+          "additions": 3,
+          "deletions": 3,
+          "accepted_lines": 3
+        },
+        "Cargo.toml": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        ".agents/skills/verify-parins/features/cli-check-and-file-mode.md": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        "CHANGELOG.md": {
+          "additions": 25,
+          "accepted_lines": 25
+        }
+      }
+    }
+  }
+}

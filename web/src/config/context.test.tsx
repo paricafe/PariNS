@@ -28,6 +28,18 @@ function mount(api: ApiClient, refreshSession: () => Promise<void> = async () =>
 }
 
 describe('single configuration draft', () => {
+  it('reviews the proposed settings without changing the editable draft or writing configuration', async () => {
+    const { api, request } = fixture();
+    const hook = mount(api);
+    await waitFor(() => expect(hook.result.current.draft?.revision).toBe(1));
+    act(() => hook.result.current.updateField('max_inflight', '11'));
+    const draft = hook.result.current.draft;
+    await expect(hook.result.current.review()).resolves.toMatchObject({ toml: edited, impact: { restart_required: true } });
+    expect(hook.result.current.draft).toBe(draft);
+    expect(request).toHaveBeenLastCalledWith('config/validate', 'POST', { toml: edited });
+    expect(request.mock.calls.some(([, method]) => method === 'PUT')).toBe(false);
+  });
+
   it('keeps disabled and conditional raw fields without counting or previewing them', async () => {
     const settings = { ...baseSettings, filter: { block_response: 'nodata', block_ipv4: null } };
     const { api, request } = fixture(async (path) => {
@@ -171,6 +183,8 @@ describe('single configuration draft', () => {
     const hook = mount(api);
     await waitFor(() => expect(hook.result.current.draft?.revision).toBe(1));
     act(() => hook.result.current.setSources(sources.map((item) => subscriptionDraft(item))));
+    await expect(hook.result.current.review()).resolves.toMatchObject({ impact: null, toml: edited });
+    expect(request.mock.calls.filter(([path]) => path.startsWith('filter/') || path === 'config/validate')).toHaveLength(0);
     let pending!: Promise<unknown>;
     await act(async () => { pending = hook.result.current.prepareSave(); });
     expect(request.mock.calls.at(-1)?.[0]).toBe('filter/subscriptions');
@@ -465,7 +479,7 @@ describe('single configuration draft', () => {
     expect(hook.result.current.locked).toBe(true);
   });
 
-  it('does not report validation for a newer draft', async () => {
+  it.each(['validate', 'review'] as const)('does not report a %s result for a newer draft', async (operation) => {
     let release!: (value: unknown) => void;
     const deferred = new Promise<unknown>((resolve) => { release = resolve; });
     const { api } = fixture(async (path, method, body) => {
@@ -477,7 +491,7 @@ describe('single configuration draft', () => {
     const hook = mount(api);
     await waitFor(() => expect(hook.result.current.draft?.revision).toBe(1));
     let pending!: Promise<unknown>;
-    act(() => { pending = hook.result.current.validate(); });
+    act(() => { pending = hook.result.current[operation](); });
     act(() => hook.result.current.updateField('max_inflight', '12'));
     release({ restart_required: true });
     await expect(pending).rejects.toThrow('app.draftChanged');

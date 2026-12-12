@@ -23,17 +23,17 @@
   min-height: 40px;
   padding: 0 16px;
   border: 1px solid transparent;
-  border-radius: var(--radius-pill, 999px);
+  border-radius: var(--radius-control, 8px);
   font-size: 14px;
   font-weight: 600;
   line-height: 1.2;
-  white-space: nowrap;
+  white-space: normal;
   transition: background-color 180ms, border-color 180ms, color 180ms, box-shadow 180ms;
 }
 .beui-button:disabled { cursor: not-allowed; opacity: .55; }
 .beui-button--primary { background: var(--primary, #5b4dff); color: var(--on-primary, #fff); }
 .beui-button--primary:not(:disabled):hover { background: color-mix(in srgb, var(--primary, #5b4dff) 88%, var(--text, #121528)); }
-.beui-button--secondary { background: color-mix(in srgb, var(--surface-strong, #fff) 72%, transparent); color: var(--text, #121528); border-color: transparent; box-shadow: var(--glass-highlight, none); }
+.beui-button--secondary { background: color-mix(in srgb, var(--surface-strong, #fff) 72%, transparent); color: var(--text, #121528); border-color: var(--control-border); box-shadow: var(--shadow); }
 .beui-button--secondary:not(:disabled):hover { background: var(--hover, #f2f2f3); }
 
 .beui-tabs {
@@ -41,9 +41,9 @@
   align-items: stretch;
   gap: 2px;
   max-width: 100%;
-  padding: 2px;
+  padding: 3px;
   overflow-x: auto;
-  border-radius: var(--radius-pill, 999px);
+  border-radius: var(--radius-control, 8px);
   background: var(--segment-track, rgb(118 118 128 / .12));
   scrollbar-width: none;
 }
@@ -55,15 +55,15 @@
   min-height: 32px;
   padding: 5px 14px;
   border: 0;
-  border-radius: var(--radius-pill, 999px);
+  border-radius: var(--radius-control, 8px);
   background: transparent;
-  color: var(--text, #161618);
+  color: var(--muted);
   font-size: 13px;
   font-weight: 500;
   white-space: nowrap;
   transition: opacity 160ms;
 }
-.beui-tab[aria-selected="true"], .beui-tab[aria-checked="true"] { font-weight: 600; }
+.beui-tab[aria-selected="true"], .beui-tab[aria-checked="true"] { color: var(--link); font-weight: 600; }
 .beui-tab:not([aria-selected="true"]):not([aria-checked="true"]):not(:disabled):active { opacity: .55; }
 .beui-tab:disabled { cursor: not-allowed; opacity: .5; }
 .beui-tab__indicator {
@@ -72,18 +72,27 @@
   z-index: -1;
   border-radius: inherit;
   background: var(--segment-thumb, #fff);
-  box-shadow: var(--glass-highlight, none), 0 0 0 .5px rgb(0 0 0 / .06);
+  box-shadow: 0 1px 3px rgb(20 36 72 / .13);
 }
 
+.beui-tab:focus-visible { outline-offset: -2px; }
+.beui-tab:not(:disabled):hover { color: var(--link); }
+.beui-tabs[role="tablist"] { gap: 18px; background: none; padding: 0; border-radius: 0; border-bottom: 1px solid var(--edge); flex-wrap: wrap; }
+.beui-tab[role="tab"] { min-height: 42px; padding: 6px 4px 10px; font-size: 14px; border-radius: 0; }
+.beui-tab[role="tab"] .beui-tab__indicator { top: auto; height: 2px; border-radius: 0; background: var(--primary); box-shadow: none; }
+@media (max-width: 520px) {
+  .beui-tabs[role="tablist"] { gap: 0 10px; justify-content: space-between; }
+  .beui-tab[role="tab"] { font-size: 13px; padding-inline: 1px; }
+}
 .beui-switch-wrap { display: inline-flex; align-items: center; gap: 12px; }
 .beui-switch {
   position: relative;
   display: inline-flex;
   align-items: center;
-  width: 51px;
-  height: 31px;
-  padding: 2px;
-  flex: 0 0 51px;
+  width: 44px;
+  height: 24px;
+  padding: 3px;
+  flex: 0 0 44px;
   border: 0;
   border-radius: 999px;
   background: var(--switch-off, rgb(120 120 128 / .16));
@@ -93,8 +102,8 @@
 .beui-switch:disabled { cursor: not-allowed; opacity: .45; }
 .beui-switch__thumb {
   display: block;
-  width: 27px;
-  height: 27px;
+  width: 18px;
+  height: 18px;
   border-radius: 999px;
   background: #fff;
   box-shadow: 0 3px 8px rgb(0 0 0 / .15), 0 3px 1px rgb(0 0 0 / .06);
@@ -147,7 +156,7 @@ body:has(.beui-drawer[open]) { overflow: hidden; }
   height: 40px;
   flex: 0 0 40px;
   border: 0;
-  border-radius: var(--radius-pill, 999px);
+  border-radius: var(--radius-control, 8px);
   background: transparent;
   color: var(--text, #121528);
 }
@@ -187,7 +196,7 @@ body:has(.beui-drawer[open]) { overflow: hidden; }
 }
 @media (pointer: coarse) {
   .beui-drawer__close { min-height: 44px; }
-  .beui-switch { min-height: 44px; }
+  .beui-switch::before { content: ""; position: absolute; inset: -10px 0; }
 }
 @media (prefers-reduced-motion: reduce) {
   .beui-button, .beui-tab, .beui-switch { transition-duration: 0ms; }

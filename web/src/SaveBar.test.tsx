@@ -20,12 +20,12 @@ const original = 'max_inflight = 10\n';
 const edited = 'max_inflight = 11\n';
 const settings = { max_inflight: 10, cache: { rules: [] }, web: null, dot: null, doh: null, doq: null };
 
-function mount(change: TransportChange | null, restart = true) {
+function mount(change: TransportChange | null, restart = true, proposed: Record<string, unknown> = {}) {
   let saved = false;
   const request = vi.fn(async (path: string, method = 'GET', body?: unknown) => {
     if (path === 'config' && method === 'GET') return saved ? { toml: edited, revision: 2, has_backup: true } : { toml: original, revision: 1, has_backup: false };
     if (path === 'config/parse') return { toml: (body as { toml: string }).toml, settings };
-    if (path === 'config/preview') return { toml: edited, settings: { ...settings, max_inflight: 11 }, transport_change: change };
+    if (path === 'config/preview') return { toml: edited, settings: { ...settings, max_inflight: 11, ...proposed }, transport_change: change };
     if (path === 'config/validate') return { valid: true, restart_required: restart, transport_change: change };
     if (path === 'config' && method === 'PUT') { saved = true; return { revision: 2, restart_required: restart, transport_change: change }; }
     throw new Error(`Unexpected ${method} ${path}`);
@@ -46,6 +46,54 @@ async function edit() {
   expect(screen.getByText('1 unsaved change')).toBeTruthy();
   expect(screen.queryByRole('button', { name: /Preview/ })).toBeNull();
 }
+
+describe('configuration review', () => {
+  it('shows saved and proposed values with the restart impact, then returns to the draft', async () => {
+    const { puts } = mount(null);
+    await edit();
+    const trigger = screen.getByRole('button', { name: 'Show changes' });
+    trigger.focus();
+    fireEvent.click(trigger);
+    const dialog = await screen.findByRole('dialog', { name: 'Changes' });
+    expect(await within(dialog).findByText(/Saving restarts DNS and clears the cache/)).toBeTruthy();
+    expect(within(dialog).getByText('Maximum in-flight queries')).toBeTruthy();
+    expect(within(dialog).getByText('10')).toBeTruthy();
+    expect(within(dialog).getByText('11')).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Keep editing' }));
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+    expect(screen.getByText('1 unsaved change')).toBeTruthy();
+    expect(puts()).toHaveLength(0);
+  });
+
+  it('still asks for confirmation when saving a protocol downgrade from the review', async () => {
+    const { puts } = mount({ to: 'http', next_origin: 'http://192.0.2.20:3000', requires_http_confirmation: true });
+    await edit();
+    fireEvent.click(screen.getByRole('button', { name: 'Show changes' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Changes' });
+    fireEvent.click(await within(dialog).findByRole('button', { name: 'Save' }));
+    const confirm = await screen.findByRole('dialog', { name: 'Confirm' });
+    expect(confirm.textContent).toContain('unencrypted HTTP');
+    fireEvent.click(within(confirm).getByRole('button', { name: 'Cancel' }));
+    expect(puts()).toHaveLength(0);
+  });
+
+  it('labels rule changes, formats time units and keeps free text literal', async () => {
+    mount(null, false, {
+      cache: { rules: [{ name: 'example.test', suffix: true, bypass: false, max_ttl_secs: 120 }] },
+      web: { public_host: 'help' },
+      upstreams: { mode: 'parallel' },
+    });
+    await edit();
+    fireEvent.click(screen.getByRole('button', { name: 'Show changes' }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Changes' }));
+    expect(await dialog.findByText(/DNS stays online/)).toBeTruthy();
+    expect(dialog.getByText('Rule 1 · Match')).toBeTruthy();
+    expect(dialog.getByText('With subdomains')).toBeTruthy();
+    expect(dialog.getByText('2 minutes')).toBeTruthy();
+    expect(dialog.getByText('help')).toBeTruthy();
+    expect(dialog.getByText('Parallel')).toBeTruthy();
+  });
+});
 
 describe('one-click save', () => {
   it('saves without a confirmation and reports the actual effect', async () => {

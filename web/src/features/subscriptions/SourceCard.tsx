@@ -69,8 +69,8 @@ export function SourceCard({ source, index, status, language, locked, working, s
             onChange={(event) => change({ ...source, [name]: event.target.value })} />
           {issue && <small id={`${id}-error`} className="field-error">{presentIssue(issue, language)}</small>}</label>;
       })}
-      <Switch label={t('enabled')} checked={source.enabled} onCheckedChange={(enabled) => change({ ...source, enabled })} />
-      <Switch label={t('auto')} checked={source.auto_update} onCheckedChange={(auto_update) => change({ ...source, auto_update })} />
+      <Switch id={fieldId('enabled')} label={t('enabled')} checked={source.enabled} onCheckedChange={(enabled) => change({ ...source, enabled })} />
+      <Switch id={fieldId('auto_update')} label={t('auto')} checked={source.auto_update} onCheckedChange={(auto_update) => change({ ...source, auto_update })} />
       <details className="more-options wide" open={!SUBSCRIPTION_ID.test(source.id) || Boolean(idIssue) || undefined}><summary>{translate('shell.moreOptions', language)}</summary>
         <label className="field">{t('id')}<input id={idInputId} value={source.id} autoComplete="off" spellCheck={false}
           aria-invalid={idIssue ? true : undefined} aria-describedby={idIssue ? `${idHelpId} ${idInputId}-error` : idHelpId}

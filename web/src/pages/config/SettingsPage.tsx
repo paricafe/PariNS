@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { Ellipsis } from 'lucide-react';
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { ArrowDown, ArrowUp, Ellipsis, FileCode2, ListChecks } from 'lucide-react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { SPRING_IOS } from '../../components/beui/motion';
 import { useNavigate } from 'react-router-dom';
@@ -16,8 +16,7 @@ import { Segmented } from '../../components/Segmented';
 import { Menu, Select } from '../../components/Popover';
 import { useBanner } from '../../components/Banner';
 import { useConfirm } from '../../components/ConfirmProvider';
-import { TransportHint, transportChangeText } from '../../components/TransportHint';
-import { lineDiff } from './lineDiff';
+import { transportChangeText } from '../../components/TransportHint';
 import { StorageTools } from './StorageTools';
 import { SecurityRuntime } from './SecurityRuntime';
 import { DohRuntimeRow } from './DohRuntime';
@@ -32,20 +31,22 @@ import { cacheRuleFields, ConfigErrorNotice, fieldErrorTarget, matchesFieldError
 const cacheTabs = ['usage', 'settings', 'rules', 'inspect'] as const;
 type CacheTab = typeof cacheTabs[number];
 
-function FieldRow({ field, language, value, onChange, disabled, issue }: { field: SettingField; language: Language; value: RawFieldValue; onChange(value: RawFieldValue): void; disabled?: boolean; issue?: ModelError }) {
+function FieldRow({ field, language, value, onChange, disabled, issue, changed }: { field: SettingField; changed: boolean; language: Language; value: RawFieldValue; onChange(value: RawFieldValue): void; disabled?: boolean; issue?: ModelError }) {
   const id = `setting-${field.path.replaceAll('.', '-')}`;
   const t = (key: string) => translate(key, language);
   const label = t(field.labelKey);
+  const mark = changed && <small className="change-mark">{t('shell.modified')}</small>;
   const help = field.helpKey ? t(field.helpKey) : null;
-  const tip = help && !field.visibleHelp ? <InfoTip text={help} label={translate('shell.about', language, { label })} /> : null;
-  const noteId = help && field.visibleHelp ? `${id}-help` : undefined;
+  const showHelp = field.visibleHelp || field.type === 'lines';
+  const tip = help && !showHelp ? <InfoTip text={help} label={translate('shell.about', language, { label })} /> : null;
+  const noteId = help && showHelp ? `${id}-help` : undefined;
   const errorId = issue ? `${id}-error` : undefined;
   const describedBy = [noteId, errorId].filter(Boolean).join(' ') || undefined;
   const invalid = issue ? true : undefined;
   const errorNote = issue ? <small id={errorId} className="row-note field-error">{presentIssue(issue, language)}</small> : null;
   const note = noteId ? <small id={noteId} className="row-note">{help}</small> : null;
   const row = (control: ReactNode, layout: 'inline' | 'wide' | 'stacked' = 'wide', labelFor: string | undefined = id) => <div className="row" data-layout={layout}>
-    <div className="row-label">{labelFor ? <label htmlFor={labelFor}>{label}</label> : <span>{label}</span>}{tip}</div>
+    <div className="row-label">{labelFor ? <label htmlFor={labelFor}>{label}</label> : <span>{label}</span>}{tip}{mark}</div>
     <div className="row-control">{control}</div>{note}{errorNote}
   </div>;
   if (field.type === 'endpoint') {
@@ -54,7 +55,7 @@ function FieldRow({ field, language, value, onChange, disabled, issue }: { field
     const portInvalid = issue && issue.path !== `${field.path}.address` ? true : undefined;
     const defaultPort = field.path.startsWith('doh.') ? '443' : '853';
     return <div className="row" data-layout="wide">
-      <div className="row-label"><span>{label}</span></div>
+      <div className="row-label"><span>{label}</span>{mark}</div>
       <div className="row-control endpoint-grid">
         <input id={`${id}-address`} aria-label={t('settings.listener.address.label')} value={parts.address} disabled={disabled} spellCheck={false} autoComplete="off" aria-invalid={addressInvalid} aria-describedby={describedBy} placeholder={t('settings.listener.address.placeholder')} onChange={(event) => onChange({ ...parts, address: event.target.value })} />
         <input id={`${id}-port`} aria-label={t('settings.listener.port.label')} className="port-input" value={parts.port} disabled={disabled} inputMode="numeric" spellCheck={false} autoComplete="off" aria-invalid={portInvalid} aria-describedby={describedBy} placeholder={defaultPort} onChange={(event) => onChange({ ...parts, port: event.target.value })} />
@@ -64,7 +65,7 @@ function FieldRow({ field, language, value, onChange, disabled, issue }: { field
     </div>;
   }
   if (field.type === 'checkbox') return <div className="row" data-layout="inline">
-    <div className="row-label"><label htmlFor={id}>{label}</label>{tip}</div>
+    <div className="row-label"><label htmlFor={id}>{label}</label>{tip}{mark}</div>
     <div className="row-control"><Switch id={id} checked={value === true} disabled={disabled} onCheckedChange={onChange} aria-describedby={noteId} /></div>
     {note && <div className="settings-expand row-note-wrap" data-open={value === true} inert={value !== true}><div>{note}</div></div>}
   </div>;
@@ -119,16 +120,27 @@ function GenericSettings({ pageId, language }: { pageId: SettingPageId; language
     const enabled = group.optional ? draft.optional[group.optional] ?? getPath(draft.settings, group.optional) !== null : true;
     const filterExternal = group.id === 'filterRules' && Boolean(draft.fields.filter_file ?? getPath(draft.settings, 'filter_file'));
     const disabled = controlsLocked || !enabled || filterExternal;
+    const toggled = group.optional && enabled !== (getPath(draft.base, group.optional) !== null);
     const visible = group.fields.filter((field) => shown(field.when) || hasError(field));
     const main = visible.filter((field) => !field.advanced);
     const more = visible.filter((field) => field.advanced);
     const open = moreOpen.has(group.id);
     const headingId = `group-${group.id}`;
-    const rows = (fields: readonly SettingField[]) => fields.map((field) => <FieldRow key={field.path} field={field} language={language} disabled={disabled} value={value(field)} issue={matchesFieldError(error, field.path) ? error : undefined} onChange={(next) => updateField(field.path, next)} />);
-    return <section className="settings-group" key={group.id} aria-labelledby={headingId}>
-      <h2 id={headingId} className="group-title">{t(group.titleKey)}</h2>
+    const rows = (fields: readonly SettingField[]) => fields.map((field) => {
+      const current = value(field);
+      const saved = fieldDisplayValue(getPath(draft.base, field.path), field);
+      return <FieldRow key={field.path} field={field} language={language} disabled={disabled} value={current}
+        changed={enabled && !toggled && JSON.stringify(current) !== JSON.stringify(saved)} issue={matchesFieldError(error, field.path) ? error : undefined}
+        onChange={(next) => updateField(field.path, next)} />;
+    });
+    return <section className="settings-group form-section" key={group.id} aria-labelledby={headingId}>
+      <div className="group-intro">
+        <h2 id={headingId} className="group-title">{t(group.titleKey)}</h2>
+        {group.id === 'upstreams' && recursive && <p className="group-footer notice-footer">{t('settings.group.upstreams.recursiveHint')}</p>}
+        {(filterExternal || group.helpKey) && <p className={group.id === 'resolution' && recursive ? 'group-footer notice-footer' : 'group-footer'}>{t(filterExternal ? 'settings.filter_file.help' : group.helpKey!)}</p>}
+      </div>
       <div className="grouped">
-        {group.optional && <div className="row" data-layout="inline"><div className="row-label"><label htmlFor={`enable-${group.id}`}>{t(group.enableKey)}</label></div>
+        {group.optional && <div className="row" data-layout="inline"><div className="row-label"><label htmlFor={`enable-${group.id}`}>{t(group.enableKey)}</label>{toggled && <small className="change-mark">{t('shell.modified')}</small>}</div>
           <div className="row-control"><Switch id={`enable-${group.id}`} checked={enabled} disabled={controlsLocked} onCheckedChange={(next) => setOptional(group.optional!, next)} /></div></div>}
         {group.id === 'doh' && <DohRuntimeRow language={language} />}
         <div className="settings-expand" data-open={enabled} inert={!enabled}><div>
@@ -136,27 +148,8 @@ function GenericSettings({ pageId, language }: { pageId: SettingPageId; language
           {more.length > 0 && <ExpandRow label={t('shell.moreOptions')} open={open} onToggle={(next) => setMoreOpen((current) => { const set = new Set(current); if (next) set.add(group.id); else set.delete(group.id); return set; })}>{rows(more)}</ExpandRow>}
         </div></div>
       </div>
-      {group.id === 'upstreams' && recursive && <p className="group-footer notice-footer">{t('settings.group.upstreams.recursiveHint')}</p>}
-      {(filterExternal || group.helpKey) && <p className={group.id === 'resolution' && recursive ? 'group-footer notice-footer' : 'group-footer'}>{t(filterExternal ? 'settings.filter_file.help' : group.helpKey!)}</p>}
     </section>;
   })}</div>;
-}
-
-function TomlChanges({ language }: { language: Language }) {
-  const { draft } = useConfig();
-  const [open, setOpen] = useState(false);
-  const t = (key: string) => translate(key, language);
-  const diff = useMemo(() => open && draft ? lineDiff(draft.original, draft.toml) : [], [open, draft?.original, draft?.toml]);
-  if (!draft) return null;
-  return <>
-    <button type="button" className="button secondary" disabled={draft.toml === draft.original} onClick={() => setOpen(true)}>{t('app.showChanges')}</button>
-    <Drawer open={open} variant="sheet" className="diff-sheet" title={t('app.diffTitle')} closeLabel={t('ui.closeDialog')} onClose={() => setOpen(false)}>
-      <p className="muted small">{t('app.diffHelp')}</p>
-      {draft.previewTransportChange && <TransportHint change={draft.previewTransportChange} language={language} />}
-      {diff.some((line) => line.kind !== 'same') ? <pre className="diff-lines"><code>{diff.map((line, index) => <span className={`diff-${line.kind}`} key={index}>{line.kind === 'add' ? '+' : line.kind === 'remove' ? '−' : ' '}{line.text || ' '}</span>)}</code></pre>
-        : <p className="muted">{t('app.noChanges')}</p>}
-    </Drawer>
-  </>;
 }
 
 export function CacheRules({ language }: { language: Language }) {
@@ -200,8 +193,8 @@ export function CacheRules({ language }: { language: Language }) {
           : <input id={inputId} value={rule[key]} inputMode={key.endsWith('_secs') ? 'numeric' : undefined} spellCheck={false} autoComplete="off" aria-invalid={issue ? true : undefined} aria-describedby={issue ? `${inputId}-error` : undefined} onChange={(event) => update(index, key, event.target.value)} />}
         {issue && <small id={`${inputId}-error`} className="field-error">{presentIssue(issue, language)}</small>}
       </div>; })}</div>
-      <div className="rule-actions"><button type="button" className="button quiet" aria-label={translate('views.moveRuleUp', language, number)} disabled={controlsLocked || index === 0} onClick={() => move(index, index - 1)}>↑</button>
-        <button type="button" className="button quiet" aria-label={translate('views.moveRuleDown', language, number)} disabled={controlsLocked || index === rules.length - 1} onClick={() => move(index, index + 1)}>↓</button>
+      <div className="rule-actions"><button type="button" className="button quiet" aria-label={translate('views.moveRuleUp', language, number)} disabled={controlsLocked || index === 0} onClick={() => move(index, index - 1)}><ArrowUp size={16} aria-hidden="true" /></button>
+        <button type="button" className="button quiet" aria-label={translate('views.moveRuleDown', language, number)} disabled={controlsLocked || index === rules.length - 1} onClick={() => move(index, index + 1)}><ArrowDown size={16} aria-hidden="true" /></button>
         <button type="button" className="button quiet danger-text" disabled={controlsLocked} onClick={() => { keys.current = keys.current.filter((_, at) => at !== index); setRules(rules.filter((_, at) => at !== index)); }}>{t('removeRule')}</button></div>
     </motion.fieldset>; })}</AnimatePresence></div>
   </section>;
@@ -442,11 +435,11 @@ export function SettingsPage({ pageId, language }: { pageId: SettingPageId | 'ad
       } catch (reason) { setError(toConfigIssue(reason)); }
     })() },
   ];
-  return <div className="page-stack"><header className="page-head large-title"><div><h1>{title}</h1>{intro && <p className="muted">{intro}</p>}</div>
+  return <div className="page-stack"><header className="page-head settings-head"><h1>{title}</h1>{intro && <p className="muted">{intro}</p>}
       <Menu label={t('shell.more')} icon={<Ellipsis size={17} aria-hidden="true" />} actions={actions} /></header>
     {error && <ConfigErrorNotice error={error} language={language} onDismiss={() => setError(null)} />}
     {notice && <div className="notice" role="status">{notice}<button type="button" className="notice-close" onClick={() => setNotice(null)} aria-label={t('shell.dismissNotice')}>×</button></div>}
-    {pageId === 'advanced' ? formPending ? <div className="notice"><p>{error ? presentIssue(error, language) : t('app.working')}</p><button type="button" className="button secondary" onClick={() => navigate(`/${errorPage}`)}>{t('app.returnToEdit')}</button></div> : <section className="panel"><div className="toml-tools button-group"><button type="button" className="button secondary" disabled={!draft || busy} onClick={check}>{t('ui.validate')}</button><TomlChanges language={language} /></div><label htmlFor="advanced-toml" className="sr-only">TOML</label><textarea id="advanced-toml" className="toml-editor" value={draft?.toml ?? ''} disabled={busy || draft?.unknownApply} spellCheck={false} onChange={(event) => setToml(event.target.value)} /></section>
+    {pageId === 'advanced' ? formPending ? <div className="notice"><p>{error ? presentIssue(error, language) : t('app.working')}</p><button type="button" className="button secondary" onClick={() => navigate(`/${errorPage}`)}>{t('app.returnToEdit')}</button></div> : <section className="panel editor-panel"><div className="toml-tools button-group"><strong><FileCode2 size={17} aria-hidden="true" /> TOML</strong><button type="button" className="button secondary" disabled={!draft || busy} onClick={check}><ListChecks size={17} aria-hidden="true" />{t('ui.validate')}</button></div><label htmlFor="advanced-toml" className="sr-only">TOML</label><textarea id="advanced-toml" className="toml-editor" value={draft?.toml ?? ''} disabled={busy || draft?.unknownApply} spellCheck={false} onChange={(event) => setToml(event.target.value)} /></section>
       : pageId === 'cache' ? <>
         <Tabs label={title} items={cacheTabs.map((tab) => ({ value: tab, label: t(`views.cacheTab${tab[0].toUpperCase()}${tab.slice(1)}`) }))} value={cacheTab} onChange={(value) => setCacheTab(value as CacheTab)} />
         {cacheTab === 'usage' && <CacheUsage language={language} />}

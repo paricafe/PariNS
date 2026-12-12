@@ -49,7 +49,7 @@ export function LoginPage({ language }: { language: Language }) {
       if (turnstile) setResetSignal((value) => value + 1);
     }
   };
-  return <section className="auth-wrap"><div className="auth-card">
+  return <section className="auth-wrap"><div className="auth-card login-card">
     <h1>{t('loginTitle')}</h1>
     {state.credentials && <p className="notice" role="status">{translate(`account.${state.credentials}`, language)}</p>}
     {optionsFailed && <div className="notice error" role="alert"><p>{translate('app.loginOptionsFailed', language)}</p>
@@ -59,7 +59,7 @@ export function LoginPage({ language }: { language: Language }) {
       <label htmlFor="login-password">{t('password')}</label><input id="login-password" value={password} onChange={(event) => setPassword(event.target.value)} type="password" autoComplete="current-password" required />
       {turnstile && widgetAllowed && <TurnstileWidget siteKey={turnstile.site_key} action={turnstile.action} language={language} resetSignal={resetSignal} onToken={setToken} />}
       {options?.turnstile_skipped && <small className="muted">{translate('turnstile.loopbackLogin', language)}</small>}
-      {error && <p className="error" role="alert">{error}</p>}
+      {error && <p className="notice error" role="alert">{error}</p>}
       <button className="button primary" type="submit" disabled={busy || options === null}>{busy ? translate('app.working', language) : t('login')}</button>
     </form>
   </div></section>;
@@ -176,7 +176,7 @@ export function SetupPage({ language }: { language: Language }) {
           <p className="muted small">{translate('shell.setupFullConfigHelp', language)}</p>
           <label htmlFor="setup-toml">{t('setupConfig')}</label><textarea id="setup-toml" className="toml-editor" value={toml} onChange={(event) => setToml(event.target.value)} spellCheck={false} />
         </details></>}
-      {(error !== null || templateError !== null) && <p className="error" role="alert">{error ?? present(templateError, language)}</p>}
+      {(error !== null || templateError !== null) && <p className="notice error" role="alert">{error ?? present(templateError, language)}</p>}
       <div className="button-group">{step > 0 && <button className="button secondary" type="button" onClick={() => setStep((current) => current - 1)}>{t('back')}</button>}
         <button className="button primary" type="submit" disabled={busy || template === null}>{busy ? translate('app.working', language) : step === 2 ? t('start') : t('continue')}</button></div>
     </form>

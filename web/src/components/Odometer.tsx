@@ -5,7 +5,7 @@ const DIGITS = '0123456789';
 export function Odometer({ text }: { text: string }) {
   const reduced = useReducedMotion();
   const chars = [...text];
-  return <span className="odometer">
+  return <span className="odometer" data-long={chars.length > 10 || undefined}>
     <span className="odometer-visual" aria-hidden="true">{chars.map((char, index) => {
       const key = chars.length - index;
       const digit = DIGITS.indexOf(char);

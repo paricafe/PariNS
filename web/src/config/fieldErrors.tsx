@@ -12,6 +12,7 @@ export function fieldErrorTarget(path: string): { page: SettingPageId; id?: stri
   const source = /^filter_subscriptions\.sources\.(\d+)\.([a-z0-9_]+)$/.exec(path);
   const sourceLabels: Record<string, string> = {
     name: 'subscriptions.name', url: 'subscriptions.url', id: 'subscriptions.id', format: 'subscriptions.format',
+    enabled: 'subscriptions.enabled', auto_update: 'subscriptions.auto',
     update_interval_hours: 'subscriptions.interval', block_response: 'subscriptions.blockResponse',
     block_ipv4: 'settings.filter.block_ipv4.label', block_ipv6: 'settings.filter.block_ipv6.label',
   };

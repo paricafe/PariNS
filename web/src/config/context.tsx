@@ -33,10 +33,14 @@ export interface ConfigDraft {
   unknownApply: boolean;
   pendingApply: { toml: string; revision: number } | null;
   pendingRollback: { revision: number; acknowledgedRevision?: number } | null;
-  previewTransportChange: TransportChange | null;
   pendingTransportChange: TransportChange | null;
   conflict: ConfigConflict | null;
   merged: boolean;
+}
+
+export interface ConfigReview extends ParsedResponse {
+  impact: ValidationResponse | null;
+  issue?: ConfigIssue;
 }
 
 export interface PreparedSave { toml: string; settings: SettingsObject; base: SettingsObject; revision: number; version: number; restart_required: boolean; transportChange: TransportChange | null }
@@ -64,6 +68,7 @@ interface ConfigContextValue {
   importCertificate(target: OptionalListener, certificate: string, privateKey: string): Promise<void>;
   preview(): Promise<string>;
   validate(): Promise<ValidationResponse>;
+  review(): Promise<ConfigReview>;
   prepareSave(): Promise<PreparedSave>;
   commitPrepared(prepared: PreparedSave): Promise<CommitResult>;
   ensureParsed(): Promise<void>;
@@ -80,6 +85,7 @@ interface ConfigContextValue {
 type OptionalListener = 'dot' | 'doh' | 'doq';
 const ConfigContext = createContext<ConfigContextValue | null>(null);
 const fieldByPath = new Map(Object.values(settingPages).flatMap((page) => page.groups.flatMap((group) => group.fields)).map((field) => [field.path, field]));
+export const settingField = (path: string) => fieldByPath.get(path);
 const conditionalFields = [...fieldByPath.values()].filter((field) => field.when);
 const EMPTY_LISTENER = { listen: '', cert_file: '', key_file: '' };
 
@@ -121,14 +127,14 @@ function createDraft(config: ConfigResponse, parsed: ParsedResponse): ConfigDraf
   return { original: config.toml, toml: config.toml, revision: config.revision,
     hasBackup: config.has_backup, base: parsed.settings, settings: parsed.settings, fields: {}, optional: {},
     rules: null, sources: null, savedSources: configList(parsed.settings, 'filter_subscriptions.sources'), stale: false, unknownApply: false, pendingApply: null, pendingRollback: null,
-    previewTransportChange: null, pendingTransportChange: null, conflict: null, merged: false };
+    pendingTransportChange: null, conflict: null, merged: false };
 }
 
 function isObject(value: unknown): value is SettingsObject {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function changedPaths(changes: SettingsObject, prefix = ''): string[] {
+export function changedPaths(changes: SettingsObject, prefix = ''): string[] {
   return Object.entries(changes).flatMap(([key, value]) => {
     const path = prefix ? `${prefix}.${key}` : key;
     return isObject(value) && Object.keys(value).length ? changedPaths(value, path) : [path];
@@ -205,28 +211,28 @@ export function ConfigProvider({ api, active, refreshSession, children }: { api:
   const updateField = useCallback((path: string, value: RawFieldValue) => {
     if (writeLock.current || updateLock.current) return;
     version.current += 1;
-    setDraft((current) => current && ({ ...current, previewTransportChange: null, fields: { ...current.fields, [path]: value } }));
+    setDraft((current) => current && ({ ...current, fields: { ...current.fields, [path]: value } }));
   }, []);
   const setOptional = useCallback((protocol: OptionalListener, enabled: boolean) => {
     if (writeLock.current || updateLock.current) return;
     version.current += 1;
-    setDraft((current) => current && ({ ...current, previewTransportChange: null, optional: { ...current.optional, [protocol]: enabled } }));
+    setDraft((current) => current && ({ ...current, optional: { ...current.optional, [protocol]: enabled } }));
   }, []);
   const setRules = useCallback((rules: CacheRuleDraft[]) => {
     if (writeLock.current || updateLock.current) return;
     version.current += 1;
-    setDraft((current) => current && ({ ...current, previewTransportChange: null, rules }));
+    setDraft((current) => current && ({ ...current, rules }));
   }, []);
   const setToml = useCallback((toml: string) => {
     if (writeLock.current || updateLock.current) return;
     version.current += 1;
-    setDraft((current) => current && ({ ...current, toml, stale: true, previewTransportChange: null }));
+    setDraft((current) => current && ({ ...current, toml, stale: true }));
   }, []);
 
   const setSources = useCallback((sources: SubscriptionDraft[]) => {
     if (writeLock.current || updateLock.current) return;
     version.current += 1;
-    setDraft((current) => current && ({ ...current, previewTransportChange: null, sources }));
+    setDraft((current) => current && ({ ...current, sources }));
   }, []);
 
   const importCertificate = useCallback(async (target: OptionalListener, certificate: string, privateKey: string) => {
@@ -240,7 +246,7 @@ export function ConfigProvider({ api, active, refreshSession, children }: { api:
         certificate_pem: certificate, private_key_pem: privateKey,
       });
       version.current += 1;
-      setDraft((current) => current && ({ ...current, previewTransportChange: null, fields: { ...current.fields,
+      setDraft((current) => current && ({ ...current, fields: { ...current.fields,
         [`${target}.cert_file`]: result.identity.cert_file, [`${target}.key_file`]: result.identity.key_file,
       } }));
     } finally {
@@ -249,8 +255,7 @@ export function ConfigProvider({ api, active, refreshSession, children }: { api:
     }
   }, [api, busy, draft]);
 
-  const flush = useCallback(async (draft = draftRef.current, conflict?: ConfigConflict): Promise<{ toml: string; settings: SettingsObject }> => {
-    if (!draft) throw new Error('Configuration not loaded');
+  const buildCandidate = useCallback(async (draft: ConfigDraft, conflict?: ConfigConflict) => {
     const owner = version.current;
     let baseline = draft.settings;
     if (draft.stale) {
@@ -292,10 +297,7 @@ export function ConfigProvider({ api, active, refreshSession, children }: { api:
         ? await api.request<ParsedResponse>('config/preview', 'POST', { toml: conflict.remote.toml, changes })
         : { toml: conflict.remote.toml, settings: conflict.remoteSettings };
       assertVersion(owner);
-      version.current += 1;
-      setDraft({ ...createDraft(conflict.remote, { toml: conflict.remote.toml, settings: conflict.remoteSettings }),
-        toml: kept.toml, settings: kept.settings, fields: hiddenFields, merged: true });
-      return kept;
+      return { candidate: kept, hiddenFields };
     }
     const changes = diffSettings(baseline, next);
     let candidate: ParsedResponse = { toml: draft.toml, settings: baseline };
@@ -305,11 +307,42 @@ export function ConfigProvider({ api, active, refreshSession, children }: { api:
       candidate = await api.request<ParsedResponse>('config/preview', 'POST', { toml: draft.toml, changes });
     }
     assertVersion(owner);
-    version.current += 1;
-    setDraft((current) => current && ({ ...current, toml: candidate.toml, settings: candidate.settings, fields: hiddenFields, optional: {}, rules: null, sources: null, stale: false,
-      previewTransportChange: candidate.transport_change ?? null }));
-    return { toml: candidate.toml, settings: candidate.settings };
+    return { candidate, hiddenFields };
   }, [api]);
+
+  const flush = useCallback(async (draft = draftRef.current, conflict?: ConfigConflict): Promise<{ toml: string; settings: SettingsObject }> => {
+    if (!draft) throw new Error('Configuration not loaded');
+    const owner = version.current;
+    const { candidate, hiddenFields } = await buildCandidate(draft, conflict);
+    assertVersion(owner);
+    version.current += 1;
+    if (conflict) {
+      setDraft({ ...createDraft(conflict.remote, { toml: conflict.remote.toml, settings: conflict.remoteSettings }),
+        toml: candidate.toml, settings: candidate.settings, fields: hiddenFields, merged: true });
+      return candidate;
+    }
+    setDraft((current) => current && ({ ...current, toml: candidate.toml, settings: candidate.settings, fields: hiddenFields, optional: {}, rules: null, sources: null, stale: false }));
+    return { toml: candidate.toml, settings: candidate.settings };
+  }, [buildCandidate]);
+
+  const review = useCallback(async (): Promise<ConfigReview> => {
+    const current = draftRef.current;
+    if (!current || current.unknownApply || current.conflict || writeLock.current || updateLock.current) throw new Error('api.BUSY');
+    const owner = version.current;
+    const { candidate } = await buildCandidate(current);
+    assertVersion(owner);
+    // Only saving may download new subscription material needed for validation.
+    if (newSources(candidate.settings, current.base).length) return { ...candidate, impact: null };
+    let impact: ValidationResponse;
+    try { impact = await api.request<ValidationResponse>('config/validate', 'POST', { toml: candidate.toml }); }
+    catch (reason) {
+      assertVersion(owner);
+      if (reason instanceof StaleRequest) throw reason;
+      return { ...candidate, impact: null, issue: toConfigIssue(reason) };
+    }
+    assertVersion(owner);
+    return { ...candidate, impact };
+  }, [api, buildCandidate]);
 
   const syncWithServer = useCallback(async (saved?: ConfigResponse): Promise<Reconciled | null> => {
     const draft = draftRef.current;
@@ -546,8 +579,8 @@ export function ConfigProvider({ api, active, refreshSession, children }: { api:
   }, [flush]);
 
   const value = useMemo<ConfigContextValue>(() => ({ draft, busy: busy || updateLocked, locked: writeLock.current || updateLocked || Boolean(draft?.unknownApply), error, progress, dirty: changeCount(draft) > 0, changes: changeCount(draft), setError, updateField,
-    setOptional, setRules, setSources, setToml, importCertificate, preview, validate, prepareSave, commitPrepared, ensureParsed, reload, previewRollback, rollback, resolveUnknown, resolveConflict, exportDraft, discard, setUpdateLocked }),
-  [draft, busy, updateLocked, error, progress, updateField, setOptional, setRules, setSources, setToml, importCertificate, preview, validate, prepareSave, commitPrepared, ensureParsed, reload, previewRollback, rollback, resolveUnknown, resolveConflict, exportDraft, discard, setUpdateLocked]);
+    setOptional, setRules, setSources, setToml, importCertificate, preview, validate, review, prepareSave, commitPrepared, ensureParsed, reload, previewRollback, rollback, resolveUnknown, resolveConflict, exportDraft, discard, setUpdateLocked }),
+  [draft, busy, updateLocked, error, progress, updateField, setOptional, setRules, setSources, setToml, importCertificate, preview, validate, review, prepareSave, commitPrepared, ensureParsed, reload, previewRollback, rollback, resolveUnknown, resolveConflict, exportDraft, discard, setUpdateLocked]);
   return <ConfigContext.Provider value={value}>{children}</ConfigContext.Provider>;
 }
 

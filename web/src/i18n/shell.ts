@@ -1,5 +1,14 @@
 // Strings for the refreshed console shell, overview and unit controls.
 export const shellMessages = {
+  modified: ['已修改', 'Modified'],
+  discardShort: ['放弃', 'Discard'],
+  field: ['设置项', 'Setting'],
+  savedValue: ['已保存', 'Saved'],
+  draftValue: ['修改后', 'Proposed'],
+  editAgain: ['继续编辑', 'Keep editing'],
+  showToml: ['对比 TOML 原文', 'Compare TOML'],
+  subscriptionCheck: ['保存时会先下载新增的订阅规则，再检查是否需要重启 DNS。', 'Saving downloads new subscription rules before checking whether DNS needs to restart.'],
+  unsaved: ['有未保存的修改', 'Unsaved changes'],
   unsavedOne: ['1 项修改未保存', '1 unsaved change'],
   unsavedMany: ['{count} 项修改未保存', '{count} unsaved changes'],
   dismissNotice: ['关闭提示', 'Dismiss notice'],

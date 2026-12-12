@@ -1,13 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { motion, useReducedMotion, useScroll, useTransform } from 'motion/react';
+import { motion, useReducedMotion } from 'motion/react';
 import { SPRING_IOS, SPRING_IOS_FAST } from './components/beui/motion';
 import { Navigate, NavLink, Route, Routes, useLocation, useNavigate, useNavigationType } from 'react-router-dom';
-import { Activity, BookOpenText, CircleArrowUp, Database, FileCode2, Filter, Layers, LockKeyhole, LogOut, Menu, Network, Settings2, X } from 'lucide-react';
+import { Activity, BookOpenText, ChevronRight, CircleArrowUp, Database, FileCode2, Filter, Layers, LockKeyhole, LogOut, Menu, Network, Settings2 } from 'lucide-react';
 import { LoginPage, SetupPage } from './AuthPages';
 import { translate, presentIssue, type Language } from './i18n';
 import { useAppearance, type Appearance } from './appearance/useAppearance';
 import { ConfigProvider, needsFormFlush, toConfigIssue, useConfig, type ConfigIssue } from './config/context';
+import { ReviewChanges } from './pages/config/ReviewChanges';
 import { SettingsPage } from './pages/config/SettingsPage';
 import { OverviewPage, LogsPage } from './pages/observability';
 import { SessionProvider, useSession } from './session/context';
@@ -70,7 +71,23 @@ export function SaveBar({ language }: { language: Language }) {
     if (result === 'applied') banner(t(rollbackPending ? 'app.rollbackComplete' : 'app.configSaved'));
     else setChangedElsewhere(true);
   });
-  if (!draft || (!dirty && !draft.unknownApply && !draft.conflict)) return null;
+  const visible = Boolean(draft && (dirty || draft.unknownApply || draft.conflict));
+  const bar = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const element = bar.current;
+    if (!element) return;
+    const revealField = () => {
+      const field = document.activeElement;
+      if (!(field instanceof HTMLElement) || !field.matches('main :is(input, textarea, select, button)')) return;
+      const bounds = field.getBoundingClientRect();
+      const overlap = bounds.bottom - element.offsetTop + 12;
+      if (overlap > 0 && bounds.top > 84) window.scrollBy({ top: Math.min(overlap, bounds.top - 84), behavior: 'instant' });
+    };
+    revealField();
+    document.addEventListener('focusin', revealField);
+    return () => document.removeEventListener('focusin', revealField);
+  }, [visible]);
+  if (!draft || !visible) return null;
   const settleFocus = () => requestAnimationFrame(() => { if (!document.activeElement || document.activeElement === document.body) document.getElementById('main-content')?.focus({ preventScroll: true }); });
   const runSave = async (trigger: HTMLElement) => {
     try {
@@ -86,21 +103,24 @@ export function SaveBar({ language }: { language: Language }) {
   const conflict = draft.conflict;
   const status = draft.unknownApply ? t(changedElsewhere ? 'api.REVISION' : confirmation.state === 'unresolved' ? 'app.saveStillUnknown' : confirmation.state === 'failed'
     ? draft.pendingRollback ? 'app.rollbackNeedsCheck' : 'app.saveUnknown' : 'shell.confirming')
-    : conflict ? t('app.changedElsewhere') : progress ? t(progress) : changes === 1 ? t('shell.unsavedOne') : translate('shell.unsavedMany', language, { count: changes });
+    : conflict ? t('app.changedElsewhere') : progress ? t(progress) : draft.toml !== draft.original ? t('shell.unsaved') : changes === 1 ? t('shell.unsavedOne') : translate('shell.unsavedMany', language, { count: changes });
   const detail = conflict ? conflict.issue ? presentIssue(conflict.issue, language)
     : conflict.paths.length ? translate('app.conflictFields', language, { fields: conflict.paths.map((path) => formatFieldPath(path, language)).join(', ') }) : t('app.conflictToml')
     : draft.merged && !draft.unknownApply ? t('app.mergedElsewhere') : null;
-  return <motion.div className="save-bar" role="region" aria-label={t('ui.draft')} initial={reduced ? false : { opacity: 0, y: 40, scale: .96 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={reduced ? { duration: 0 } : SPRING_IOS}>
-    <div className="save-bar-content"><div><strong role={conflict || draft.merged || progress || draft.unknownApply ? 'status' : undefined}>{status}</strong>
+  return <motion.div ref={bar} className="save-bar" role="region" aria-label={t('ui.draft')} initial={reduced ? false : { opacity: 0, y: 40, scale: .96 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={reduced ? { duration: 0 } : SPRING_IOS}>
+    <div className="save-bar-content"><div className="save-status"><strong role={conflict || draft.merged || progress || draft.unknownApply ? 'status' : undefined}>{status}</strong>
       {detail && <p className="small muted save-bar-detail">{detail}</p>}
       {draft.unknownApply && draft.pendingTransportChange && <TransportHint change={draft.pendingTransportChange} language={language} link />}</div>
-      <div className="button-group">{draft.unknownApply ? <><button type="button" className="button secondary" disabled={busy} onClick={discardChanges}>{t('app.discard')}</button>
+      <div className="button-group">
+        {(draft.unknownApply || conflict) && <ReviewChanges language={language} />}
+        {draft.unknownApply ? <><button type="button" className="button secondary" disabled={busy} onClick={discardChanges}>{t('app.discard')}</button>
         {(confirmation.state === 'unresolved' || confirmation.state === 'failed') && <button type="button" className="button primary" disabled={busy} onClick={confirmation.check}>{t(draft.pendingRollback ? 'app.checkRollback' : 'app.checkSave')}</button>}</>
         : conflict ? <>
           <button type="button" className="button secondary" disabled={busy} onClick={() => void resolveConflict('theirs').then(settleFocus).catch(() => {})}>{t('app.keepTheirs')}</button>
           <Button variant="primary" disabled={busy} onClick={() => void resolveConflict('mine').catch(() => {})}>{t('app.keepMine')}</Button></>
         : <>
-        <button type="button" className="button quiet" disabled={busy} onClick={discardChanges}>{t('app.discard')}</button>
+        <button type="button" className="button quiet" disabled={busy} onClick={discardChanges} aria-label={t('app.discard')}>{t('shell.discardShort')}</button>
+        <ReviewChanges language={language} onSave={(trigger) => void runSave(trigger)} />
         <Button variant="primary" disabled={busy} onClick={(event) => void runSave(event.currentTarget)}>{t('app.save')}</Button></>}</div>
     </div>
   </motion.div>;
@@ -125,15 +145,10 @@ function ReadyConsole({ appearance }: { appearance: Appearance }) {
   }, [location.key, navigationType]);
   useEffect(() => {
     const element = routeContent.current;
-    if (!element?.animate) return;
-    const frames = reduced ? [{ opacity: 0 }, { opacity: 1 }]
-      : [{ opacity: 0, transform: 'translateY(8px)' }, { opacity: 1, transform: 'none' }];
-    const animation = element.animate(frames, { duration: reduced ? 120 : 240, easing: 'cubic-bezier(.16, 1, .3, 1)' });
+    if (!element?.animate || reduced) return;
+    const animation = element.animate([{ opacity: .5 }, { opacity: 1 }], { duration: 160, easing: 'ease-out' });
     return () => animation.cancel();
   }, [location.pathname, reduced]);
-  const { scrollY } = useScroll();
-  const titleOpacity = useTransform(scrollY, [28, 64], [0, 1]);
-  const barMaterial = useTransform(scrollY, [0, 48], [0, 1]);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [logoutError, setLogoutError] = useState<ConfigIssue | null>(null);
   useEffect(() => { setMobileOpen(false); setNavigationHint(null); }, [location.pathname]);
@@ -195,14 +210,18 @@ function ReadyConsole({ appearance }: { appearance: Appearance }) {
     {navigationHint && createPortal(<span className="nav-tooltip" aria-hidden="true" style={{ left: navigationHint.left, top: navigationHint.top }}
       onPointerEnter={() => window.clearTimeout(hintTimer.current)} onPointerLeave={() => { if (document.activeElement !== navigationHint.anchor) hideNavigationHint(); }}>{navigationHint.label}</span>, document.body)}
     <aside className="sidebar" aria-label={t('navLabel')}>
-      <div className="sidebar-brand"><span className="brand-mark" aria-hidden="true">P</span><span><strong>PariNS</strong><small>{t('brand')}</small></span><button type="button" className="icon-button mobile-close" onClick={() => setMobileOpen(false)} aria-label={t('closeNavigation')}><X size={20} /></button></div>
+      <div className="sidebar-brand"><span className="brand-mark" aria-hidden="true">P</span><span><strong>PariNS</strong><small>{t('brand')}</small></span></div>
       {nav('desktop')}
     </aside>
-    <Drawer open={mobileOpen} onClose={() => setMobileOpen(false)} title="PariNS" side="left" closeLabel={t('closeNavigation')}>{nav('mobile')}</Drawer>
-    <div className="shell-main"><header className="topbar"><motion.span className="topbar-material" aria-hidden="true" style={{ opacity: barMaterial }} />
+    <Drawer open={mobileOpen} onClose={() => setMobileOpen(false)} title={<span className="brand-link"><span className="brand-mark" aria-hidden="true">P</span>PariNS</span>} side="left" closeLabel={t('closeNavigation')}>{nav('mobile')}</Drawer>
+    <div className="shell-main"><header className="topbar">
       <button type="button" className="icon-button mobile-menu" onClick={() => setMobileOpen(true)} aria-label={t('showNavigation')}><Menu size={20} /></button>
-      <motion.span className="topbar-title" style={{ opacity: titleOpacity }}>{current ? t(current.key) : t('overview')}</motion.span><span className="spacer" />
-      <Preferences appearance={appearance} /><AccountControls language={language} /><button type="button" className="button quiet logout-button" aria-label={t('logout')} title={t('logout')} disabled={config.busy || config.locked} onClick={() => void signOut()}><LogOut size={16} aria-hidden="true" /><span className="logout-label">{t('logout')}</span></button>
+      <span className="mobile-brand">PariNS</span>
+      <div className="topbar-path" aria-hidden="true">
+        <span>{t(current?.group === 'config' ? 'configuration' : 'observe')}</span>
+        <ChevronRight size={15} /><strong className="topbar-title">{current ? t(current.key) : t('overview')}</strong>
+      </div><span className="spacer" />
+      <Preferences appearance={appearance} /><span className="toolbar-divider" aria-hidden="true" /><AccountControls language={language} /><button type="button" className="button quiet logout-button" aria-label={t('logout')} title={t('logout')} disabled={config.busy || config.locked} onClick={() => void signOut()}><LogOut size={16} aria-hidden="true" /><span className="logout-label">{t('logout')}</span></button>
     </header><main id="main-content" tabIndex={-1} className="main-content">
       {logoutError && <p role="alert" className="notice error">{presentIssue(logoutError, language)}</p>}
       {config.error && (location.pathname === '/overview' || location.pathname === '/logs') && <ConfigErrorNotice error={config.error} language={language} onDismiss={() => config.setError(null)} />}

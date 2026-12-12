@@ -1,0 +1,427 @@
+.github/workflows/update-check.yml
+  21c28a6cad523e80 20
+.github/workflows/release.yml
+  21c28a6cad523e80 38,115,149
+src/flight.rs
+  21c28a6cad523e80 61
+.github/workflows/update-recovery.yml
+  21c28a6cad523e80 32
+src/manage/live.rs
+  21c28a6cad523e80 75
+.github/workflows/ci.yml
+  21c28a6cad523e80 26
+rust-toolchain.toml
+  21c28a6cad523e80 2
+.github/workflows/filter-lifecycle.yml
+  21c28a6cad523e80 23
+Cargo.toml
+  21c28a6cad523e80 5
+.github/workflows/filter-acceptance.yml
+  21c28a6cad523e80 25
+src/storage/mod.rs
+  21c28a6cad523e80 475,484
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.2.8-ntes.10",
+  "base_commit_sha": "0d3a5dfc7f822a4604eb0774c0db547591374396",
+  "prompts": {
+    "21c28a6cad523e80": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26909-c4e8-7540-95b2-2db2346eb1b7",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Natsuki-Kaede",
+      "messages": [],
+      "total_additions": 2918,
+      "total_deletions": 2889,
+      "accepted_lines": 2847,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "web/src/features/subscriptions/SourceCard.tsx": {
+          "additions": 2,
+          "deletions": 2,
+          "accepted_lines": 2
+        },
+        "src/update/ipc.rs": {
+          "additions": 1,
+          "deletions": 4,
+          "accepted_lines": 1
+        },
+        "web/src/components/Odometer.tsx": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        ".github/workflows/filter-acceptance.yml": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        "src/update/contract.rs": {
+          "additions": 14,
+          "deletions": 13,
+          "accepted_lines": 14
+        },
+        "src/update/reader.rs": {
+          "additions": 1,
+          "deletions": 8,
+          "accepted_lines": 1
+        },
+        "src/update/executor/fs.rs": {
+          "additions": 10,
+          "deletions": 5,
+          "accepted_lines": 10
+        },
+        "src/filter_subscriptions/store.rs": {
+          "additions": 82,
+          "deletions": 120,
+          "accepted_lines": 82
+        },
+        "src/storage/database.rs": {
+          "additions": 120,
+          "deletions": 150,
+          "accepted_lines": 120
+        },
+        ".github/workflows/ci.yml": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        "web/src/pages/observability/TrendChart.tsx": {
+          "additions": 176,
+          "deletions": 142,
+          "accepted_lines": 163
+        },
+        "src/metrics.rs": {
+          "additions": 82,
+          "deletions": 148,
+          "accepted_lines": 82
+        },
+        "src/config.rs": {
+          "additions": 111,
+          "deletions": 156,
+          "accepted_lines": 111
+        },
+        "src/recursion.rs": {
+          "additions": 10,
+          "deletions": 24,
+          "accepted_lines": 10
+        },
+        "web/src/config/context.tsx": {
+          "additions": 56,
+          "deletions": 23,
+          "accepted_lines": 53
+        },
+        "src/upstreams/diagnostics.rs": {
+          "additions": 39,
+          "accepted_lines": 39
+        },
+        "web/package.json": {
+          "additions": 5,
+          "deletions": 5,
+          "accepted_lines": 2
+        },
+        "web/src/AuthPages.tsx": {
+          "additions": 3,
+          "deletions": 3,
+          "accepted_lines": 3
+        },
+        "web/src/pages/observability/observability.css": {
+          "additions": 11,
+          "deletions": 3,
+          "accepted_lines": 11
+        },
+        "src/resolver.rs": {
+          "additions": 167,
+          "deletions": 244,
+          "accepted_lines": 167
+        },
+        "src/upstream.rs": {
+          "additions": 16,
+          "deletions": 28,
+          "accepted_lines": 16
+        },
+        "src/quic.rs": {
+          "additions": 7,
+          "deletions": 29,
+          "accepted_lines": 7
+        },
+        "src/quic/diagnostics.rs": {
+          "additions": 35,
+          "deletions": 67,
+          "accepted_lines": 35
+        },
+        "src/manage/live.rs": {
+          "additions": 3,
+          "deletions": 7,
+          "accepted_lines": 3
+        },
+        ".github/workflows/filter-lifecycle.yml": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        ".github/workflows/release.yml": {
+          "additions": 3,
+          "deletions": 3,
+          "accepted_lines": 3
+        },
+        "web/src/pages/observability/LogDetail.tsx": {
+          "additions": 64,
+          "accepted_lines": 64
+        },
+        "src/flight.rs": {
+          "additions": 19,
+          "deletions": 1,
+          "accepted_lines": 19
+        },
+        "src/manage/updates.rs": {
+          "additions": 46,
+          "deletions": 52,
+          "accepted_lines": 46
+        },
+        ".github/workflows/update-recovery.yml": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        "rust-toolchain.toml": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        "Cargo.toml": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        "src/update/executor/journal.rs": {
+          "additions": 8,
+          "deletions": 5,
+          "accepted_lines": 8
+        },
+        "src/update/executor/mod.rs": {
+          "additions": 82,
+          "deletions": 128,
+          "accepted_lines": 82
+        },
+        "src/filter_subscriptions/service.rs": {
+          "additions": 13,
+          "deletions": 19,
+          "accepted_lines": 13
+        },
+        "web/src/pages/observability/OverviewPage.tsx": {
+          "additions": 63,
+          "deletions": 24,
+          "accepted_lines": 62
+        },
+        "web/src/pages/observability/trend.css": {
+          "additions": 14,
+          "accepted_lines": 14
+        },
+        "src/storage/mod.rs": {
+          "additions": 2,
+          "deletions": 2,
+          "accepted_lines": 2
+        },
+        "src/manage/runtime.rs": {
+          "additions": 15,
+          "deletions": 29,
+          "accepted_lines": 15
+        },
+        "web/src/SaveBar.test.tsx": {
+          "additions": 50,
+          "deletions": 2,
+          "accepted_lines": 50
+        },
+        "web/src/config/context.test.tsx": {
+          "additions": 16,
+          "deletions": 2,
+          "accepted_lines": 16
+        },
+        "src/server.rs": {
+          "additions": 8,
+          "deletions": 25,
+          "accepted_lines": 8
+        },
+        "src/admin.rs": {
+          "additions": 14,
+          "deletions": 37,
+          "accepted_lines": 14
+        },
+        "src/upstreams.rs": {
+          "additions": 1,
+          "deletions": 8,
+          "accepted_lines": 1
+        },
+        "src/manage/filters.rs": {
+          "additions": 1,
+          "deletions": 3,
+          "accepted_lines": 1
+        },
+        "src/manage/transport.rs": {
+          "additions": 22,
+          "deletions": 7,
+          "accepted_lines": 22
+        },
+        "src/manage/mod.rs": {
+          "additions": 116,
+          "deletions": 167,
+          "accepted_lines": 116
+        },
+        "web/src/i18n/views.ts": {
+          "additions": 28,
+          "accepted_lines": 28
+        },
+        "web/src/i18n/shell.ts": {
+          "additions": 9,
+          "accepted_lines": 9
+        },
+        "src/manage/updates/state.rs": {
+          "additions": 17,
+          "deletions": 4,
+          "accepted_lines": 17
+        },
+        "src/manage/account.rs": {
+          "additions": 2,
+          "deletions": 8,
+          "accepted_lines": 2
+        },
+        "src/ingress.rs": {
+          "additions": 87,
+          "deletions": 20,
+          "accepted_lines": 87
+        },
+        "src/main.rs": {
+          "additions": 1,
+          "deletions": 7,
+          "accepted_lines": 1
+        },
+        "web/src/pages/observability/__tests__/trend.test.tsx": {
+          "additions": 48,
+          "accepted_lines": 48
+        },
+        ".github/workflows/update-check.yml": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        "web/src/config/fieldErrors.tsx": {
+          "additions": 1,
+          "accepted_lines": 1
+        },
+        "src/filter_subscriptions/service/operations.rs": {
+          "additions": 206,
+          "deletions": 244,
+          "accepted_lines": 206
+        },
+        "web/src/App.tsx": {
+          "additions": 43,
+          "deletions": 23,
+          "accepted_lines": 42
+        },
+        "src/filter_subscriptions/download.rs": {
+          "additions": 12,
+          "deletions": 15,
+          "accepted_lines": 12
+        },
+        "src/https_reader.rs": {
+          "additions": 1,
+          "deletions": 10,
+          "accepted_lines": 1
+        },
+        "src/policy.rs": {
+          "additions": 24,
+          "deletions": 30,
+          "accepted_lines": 24
+        },
+        "src/cache.rs": {
+          "additions": 16,
+          "deletions": 31,
+          "accepted_lines": 16
+        },
+        "src/manage/observation.rs": {
+          "additions": 1,
+          "deletions": 6,
+          "accepted_lines": 1
+        },
+        "web/src/pages/config/ReviewChanges.tsx": {
+          "additions": 173,
+          "deletions": 24,
+          "accepted_lines": 149
+        },
+        "src/doh.rs": {
+          "additions": 47,
+          "deletions": 56,
+          "accepted_lines": 47
+        },
+        "web/src/style.css": {
+          "additions": 401,
+          "deletions": 291,
+          "accepted_lines": 377
+        },
+        "src/manage/updates/operation.rs": {
+          "additions": 38,
+          "deletions": 64,
+          "accepted_lines": 38
+        },
+        "web/src/components/beui/style.css": {
+          "additions": 26,
+          "deletions": 17,
+          "accepted_lines": 26
+        },
+        "src/limits.rs": {
+          "additions": 1,
+          "deletions": 4,
+          "accepted_lines": 1
+        },
+        "web/src/pages/config/SettingsPage.tsx": {
+          "additions": 34,
+          "deletions": 43,
+          "accepted_lines": 32
+        },
+        "src/policy/radix.rs": {
+          "additions": 32,
+          "deletions": 55,
+          "accepted_lines": 32
+        },
+        "web/src/pages/observability/LogsPage.tsx": {
+          "additions": 51,
+          "deletions": 67,
+          "accepted_lines": 51
+        },
+        "web/src/pages/observability/CacheMeters.tsx": {
+          "additions": 22,
+          "accepted_lines": 22
+        },
+        "src/tls/certificates.rs": {
+          "additions": 8,
+          "deletions": 34,
+          "accepted_lines": 8
+        },
+        "src/ecs.rs": {
+          "additions": 9,
+          "deletions": 17,
+          "accepted_lines": 9
+        },
+        "web/src/i18n/console.ts": {
+          "additions": 4,
+          "deletions": 4,
+          "accepted_lines": 4
+        },
+        "src/tls.rs": {
+          "additions": 47,
+          "deletions": 85,
+          "accepted_lines": 47
+        },
+        "src/cache/sharing.rs": {
+          "additions": 13,
+          "deletions": 27,
+          "accepted_lines": 13
+        }
+      }
+    }
+  }
+}

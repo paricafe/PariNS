@@ -53,6 +53,11 @@ jobs:
           node --test scripts/test-wire-load.mjs
           node scripts/test-filter-lifecycle.mjs --self-test
           node scripts/test-update-check.mjs --self-test
+      - name: Formal verification baseline hygiene
+        if: runner.os == 'Linux'
+        run: |
+          bash -n scripts/check-formal-verify-hygiene.sh
+          bash scripts/check-formal-verify-hygiene.sh
       - if: runner.os == 'Linux'
         run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings

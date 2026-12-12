@@ -89,7 +89,9 @@ lan_ip_re = re.compile(
     r"|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}"
     r"|192\.168\.\d{1,3}\.\d{1,3})\b"
 )
-statechart_flag_re = re.compile(r"(?:--out\s+\S+|--config\s+\S+|--view\s+\S+)")
+statechart_flag_re = re.compile(
+    r"(?:--out(?:\s+|=)\S+|--config(?:\s+|=)\S+|--view(?:\s+|=)\S+|--tactics\b)"
+)
 
 current_user = ""
 try:
@@ -135,14 +137,19 @@ for path in files:
                 flag(posix_path, lineno, "statechart-leak", "do not copy /statechart script paths or CLI flags into generated formal-verify skill")
 
 if repo_mode:
-    for git_cmd in (
-        ["git", "diff", "--cached", "--name-only", "--", "docs/"],
-        ["git", "ls-files", "--", "docs/"],
-    ):
-        res = subprocess.run(git_cmd, capture_output=True, text=True, check=True)
-        for tracked in res.stdout.splitlines():
-            if tracked.strip():
-                flag(tracked.strip(), 1, "docs-tracked", "ignored docs/ path must never be tracked or staged")
+    protected_dirs = [
+        ("docs/", "docs-tracked", "ignored docs/ path must never be tracked or staged"),
+        (".audit/", "audit-tracked", "local .audit/ trail must never be tracked or staged"),
+    ]
+    for path_prefix, rule_name, rule_msg in protected_dirs:
+        for git_cmd in (
+            ["git", "diff", "--cached", "--name-only", "--", path_prefix],
+            ["git", "ls-files", "--", path_prefix],
+        ):
+            res = subprocess.run(git_cmd, capture_output=True, text=True, check=True)
+            for tracked in res.stdout.splitlines():
+                if tracked.strip():
+                    flag(tracked.strip(), 1, rule_name, rule_msg)
 
 if violations:
     for v in violations:

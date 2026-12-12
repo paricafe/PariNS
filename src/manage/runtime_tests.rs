@@ -697,16 +697,21 @@ async fn update_settings_change_only_management_state_even_with_dns_stopped() {
     let generation = manager.generation;
     let storage_revision = manager.services.storage.status().configured_revision;
     let original = &manager.saved.as_ref().unwrap().toml;
-    assert!(manager.updates_only(original).unwrap());
-    assert!(
-        manager
-            .updates_only(&format!("{original}\n# formatting only"))
-            .unwrap()
+    assert_eq!(
+        manager.change_impact(original).unwrap(),
+        ChangeImpact::UpdatesOnly
     );
-    assert!(
+    assert_eq!(
         manager
-            .updates_only(&format!("{original}\n[updates]\n"))
-            .unwrap()
+            .change_impact(&format!("{original}\n# formatting only"))
+            .unwrap(),
+        ChangeImpact::UpdatesOnly
+    );
+    assert_eq!(
+        manager
+            .change_impact(&format!("{original}\n[updates]\n"))
+            .unwrap(),
+        ChangeImpact::UpdatesOnly
     );
     let mut next = manager.saved.clone().unwrap();
     next.revision += 1;
@@ -972,5 +977,44 @@ async fn an_unreadable_rollback_copy_keeps_management_and_marks_rollback_unavail
     next.toml.push_str("\n# changed\n");
     manager.apply(next).await.unwrap();
     assert_eq!(manager.status()["rollback_unavailable"], Value::Null);
+    manager.terminal_shutdown(true).await;
+}
+
+#[tokio::test]
+async fn explicit_defaults_do_not_restart_or_replace_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("state")).unwrap();
+    store
+        .save(&Stored {
+            username: "admin".into(),
+            password_hash: super::super::store::hash_password("local-test-password").unwrap(),
+            toml: config(),
+            previous: None,
+            revision: 1,
+        })
+        .unwrap();
+    let active = Arc::new(Mutex::new(Active {
+        snapshot: Arc::new(Snapshot::initial()),
+        sessions: vec![],
+    }));
+    let mut manager = Manager::open(store, "127.0.0.1:3000".parse().unwrap(), active)
+        .await
+        .unwrap();
+    let resolver = manager.resolver().unwrap().clone();
+    let cache = resolver.cache();
+    let generation = manager.generation;
+    let mut next = manager.saved.clone().unwrap();
+    next.revision += 1;
+    next.toml.push_str(
+        "\n[source_limits]\nenabled = false\n[ecs]\nenabled = false\n[cache]\nenabled = true\n[coalescing]\nenabled = true\n",
+    );
+    assert_eq!(
+        manager.change_impact(&next.toml).unwrap(),
+        ChangeImpact::UpdatesOnly
+    );
+    assert!(!manager.apply(next).await.unwrap());
+    assert!(Arc::ptr_eq(&resolver, manager.resolver().unwrap()));
+    assert!(Arc::ptr_eq(&cache, &manager.resolver().unwrap().cache()));
+    assert_eq!(manager.generation, generation);
     manager.terminal_shutdown(true).await;
 }

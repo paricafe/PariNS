@@ -1,43 +1,18 @@
 //! One checker belongs to the management process, not to DNS generations.
 use super::Shared;
-use crate::config::UpdatesConfig;
 use std::{sync::Arc, time::Duration};
 
 pub(super) async fn run(shared: Arc<Shared>, mut stop: tokio::sync::watch::Receiver<bool>) {
-    let updates = shared.manager.lock().await.updates.clone();
-    let mut revision = None;
-    let mut settings = UpdatesConfig::default();
+    let updates = shared.observation.updates.clone();
     loop {
         if *stop.borrow() {
             return;
         }
-        let saved = {
-            let manager = shared.manager.lock().await;
-            manager.saved.as_ref().map(|s| {
-                (
-                    s.revision,
-                    (Some(s.revision) != revision).then(|| s.toml.clone()),
-                )
-            })
-        };
-        if let Some((current, changed)) = saved {
-            if let Some(toml) = changed {
-                #[derive(serde::Deserialize)]
-                struct SavedSettings {
-                    #[serde(default)]
-                    updates: UpdatesConfig,
-                }
-                let parsed =
-                    tokio::task::spawn_blocking(move || toml::from_str::<SavedSettings>(&toml))
-                        .await
-                        .expect("parse saved configuration")
-                        .expect("saved configuration was validated by Config");
-                settings = parsed.updates;
-                revision = Some(current);
-            }
-            if !*stop.borrow() && updates.due(settings.auto_check) {
-                updates.perform_check(current, &settings).await;
-            }
+        if let Some(saved) = &shared.observation.snapshot().saved
+            && !*stop.borrow()
+            && updates.due(saved.updates.auto_check)
+        {
+            updates.perform_check(saved.revision, &saved.updates).await;
         }
         tokio::select! {
             _ = stop.changed() => {},

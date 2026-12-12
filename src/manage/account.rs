@@ -67,6 +67,7 @@ pub(super) async fn rotate(
             tokio::task::spawn_blocking(move || {
                 manager.store.save(&next).map_err(|_| internal())?;
                 manager.saved = Some(next);
+                manager.publish_observation();
                 shared.active.lock().unwrap().sessions.clear();
                 Ok(json!({"reauthentication_required":true}))
             })
@@ -118,9 +119,7 @@ where
             prepare()
         })
         .await??;
-    let permit = shared
-        .protected_mutation_permit(headers, &transport)
-        .await?;
+    let permit = shared.protected_mutation_permit(headers, &transport)?;
     let headers = headers.clone();
     tokio::spawn(async move {
         let _permit = permit;

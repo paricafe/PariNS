@@ -57,6 +57,16 @@ impl State {
             siteverify: None,
         })
     }
+
+    pub fn public_view(&self) -> Option<super::observation::CommittedTurnstile> {
+        self.keys
+            .as_ref()
+            .map(|keys| super::observation::CommittedTurnstile {
+                site_key: keys.site_key.clone(),
+                test_keys: test_secret(&keys.secret_key)
+                    .map(|passes| if passes { "pass" } else { "fail" }),
+            })
+    }
 }
 
 pub(super) fn read(dir: &Path) -> Result<Option<Keys>> {
@@ -251,14 +261,14 @@ fn unavailable() -> ApiError {
     )
 }
 
-pub(super) async fn document_needs_widget(
+pub(super) fn document_needs_widget(
     shared: &Shared,
     transport: &Snapshot,
     peer: SocketAddr,
     headers: &HeaderMap,
 ) -> bool {
     !loopback(peer)
-        && shared.manager.lock().await.turnstile.keys.is_some()
+        && shared.observation.snapshot().turnstile.is_some()
         && shared
             .find_session(headers, transport)
             .ok()
@@ -266,27 +276,25 @@ pub(super) async fn document_needs_widget(
             .is_none()
 }
 
-pub(super) async fn options(shared: &Shared, peer: SocketAddr) -> Value {
-    let manager = shared.manager.lock().await;
-    let keys = manager.turnstile.keys.as_ref();
-    let skipped = keys.is_some() && loopback(peer);
+pub(super) fn options(shared: &Shared, peer: SocketAddr) -> Value {
+    let view = shared.observation.snapshot();
+    let skipped = view.turnstile.is_some() && loopback(peer);
     json!({
-        "turnstile": keys.filter(|_| !skipped).map(|keys| json!({
-            "site_key": keys.site_key,
+        "turnstile": view.turnstile.as_ref().filter(|_| !skipped).map(|turnstile| json!({
+            "site_key": turnstile.site_key,
             "action": ACTION,
         })),
         "turnstile_skipped": skipped,
     })
 }
 
-pub(super) async fn view(shared: &Shared, peer: SocketAddr) -> Value {
-    let manager = shared.manager.lock().await;
+pub(super) fn view(shared: &Shared, peer: SocketAddr) -> Value {
+    let view = shared.observation.snapshot();
     json!({
-        "turnstile": manager.turnstile.keys.as_ref().map(|keys| json!({
-            "site_key": keys.site_key,
+        "turnstile": view.turnstile.as_ref().map(|turnstile| json!({
+            "site_key": turnstile.site_key,
             "secret_set": true,
-            "test_keys": test_secret(&keys.secret_key)
-                .map(|passes| if passes { "pass" } else { "fail" }),
+            "test_keys": turnstile.test_keys,
         })),
         "loopback": loopback(peer),
     })
@@ -389,6 +397,7 @@ pub(super) async fn change(
             persist(manager.store.clone(), next.clone()).await?;
             manager.turnstile.keys = next;
             manager.turnstile.generation += 1;
+            manager.publish_observation();
             shared.active.lock().unwrap().sessions.clear();
             Ok(json!({"reauthentication_required": true}))
         },

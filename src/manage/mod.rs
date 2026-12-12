@@ -265,28 +265,24 @@ fn decode<T: serde::de::DeserializeOwned>(body: &[u8]) -> std::result::Result<T,
 }
 
 impl Shared {
-    async fn protected_mutation_permit(
+    fn protected_mutation_permit(
         &self,
         headers: &HeaderMap,
         transport: &Snapshot,
     ) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
-        let permit = self.mutation_permit().await?;
+        let permit = self.mutation_permit()?;
         self.authorized(headers, transport)?;
         Ok(permit)
     }
 
-    async fn mutation_permit(
-        &self,
-    ) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    fn mutation_permit(&self) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
         let permit = self
             .mutation
             .clone()
             .try_acquire_owned()
             .map_err(|_| error(StatusCode::CONFLICT, "BUSY", "Another change is running"))?;
         if self
-            .manager
-            .lock()
-            .await
+            .observation
             .updates
             .frozen
             .load(std::sync::atomic::Ordering::Acquire)
@@ -560,7 +556,7 @@ async fn api(
         .unwrap_or("");
     match (method, path) {
         ("GET", "/api/session") => {
-            let setup_required = shared.manager.lock().await.saved.is_none();
+            let setup_required = shared.observation.snapshot().saved.is_none();
             let session = shared.find_session(headers, &transport)?;
             return Ok(with_transport(
                 session_view(setup_required, session.as_ref()),
@@ -611,7 +607,7 @@ async fn api(
             return Ok(json!({"valid":true,"transport_change":change}));
         }
         ("GET", "/api/login/options") => {
-            return Ok(turnstile::options(&shared, peer).await);
+            return Ok(turnstile::options(&shared, peer));
         }
         ("POST", "/api/login") => {
             shared.auth.attempt(peer.ip())?;
@@ -687,7 +683,7 @@ async fn api(
                 .and_then(|h| h.to_str().ok())
                 .unwrap_or("")
                 .to_owned();
-            let permit = shared.mutation_permit().await?;
+            let permit = shared.mutation_permit()?;
             let control = shared.clone();
             let host = host.to_owned();
             let original = transport.clone();
@@ -751,7 +747,7 @@ async fn api(
         }
         ("POST", "/api/logout") => {
             shared.revoke_session(headers, &transport)?;
-            let setup_required = shared.manager.lock().await.saved.is_none();
+            let setup_required = shared.observation.snapshot().saved.is_none();
             return Ok(with_transport(
                 session_view(setup_required, None),
                 &transport,
@@ -762,13 +758,13 @@ async fn api(
     shared.authorized(headers, &transport)?;
     match (method, path) {
         ("GET", "/api/account") => {
-            let manager = shared.manager.lock().await;
-            Ok(json!({"username":manager.saved.as_ref().ok_or_else(internal)?.username}))
+            let view = shared.observation.snapshot();
+            Ok(json!({"username":view.saved.as_ref().ok_or_else(internal)?.username}))
         }
         ("POST", "/api/account/credentials") => {
             account::rotate(shared, transport, peer, headers, body).await
         }
-        ("GET", "/api/account/turnstile") => Ok(turnstile::view(&shared, peer).await),
+        ("GET", "/api/account/turnstile") => Ok(turnstile::view(&shared, peer)),
         ("POST", "/api/account/turnstile") => {
             turnstile::change(shared, transport, peer, headers, body).await
         }
@@ -809,7 +805,7 @@ async fn api(
             shared.authorized(headers, &transport)?;
             tokio::spawn(async move {
                 let _permit = permit;
-                let updates = shared.manager.lock().await.updates.clone();
+                let updates = shared.observation.updates.clone();
                 updates.request_check().await.map_err(|(code, retry)| {
                     error(
                         if code == "rate_limited" {
@@ -849,9 +845,7 @@ async fn api(
                 "/api/stats/reset" => (decode::<TotalsReset>(body)?.totals_epoch, 1),
                 _ => (decode::<HistoryClear>(body)?.history_epoch, 2),
             };
-            let permit = shared
-                .protected_mutation_permit(headers, &transport)
-                .await?;
+            let permit = shared.protected_mutation_permit(headers, &transport)?;
             tokio::spawn(async move {
                 let _permit = permit;
                 let services = shared.observation.services.clone();
@@ -871,9 +865,7 @@ async fn api(
             #[serde(deny_unknown_fields)]
             struct Reload {}
             let _: Reload = decode(body)?;
-            let permit = shared
-                .protected_mutation_permit(headers, &transport)
-                .await?;
+            let permit = shared.protected_mutation_permit(headers, &transport)?;
             tokio::spawn(async move {
                 let _permit = permit;
                 Manager::reload_certificates(&shared.manager, "api")
@@ -885,14 +877,12 @@ async fn api(
         }
         ("POST", "/api/certificates/import") => {
             let input: CertificateImport = decode(body)?;
-            let permit = shared
-                .protected_mutation_permit(headers, &transport)
-                .await?;
+            let permit = shared.protected_mutation_permit(headers, &transport)?;
             tokio::spawn(async move {
                 let _permit = permit;
-                let store = shared.manager.lock().await.store.clone();
+                let dir = shared.observation.store_dir.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    certificates::import(&store.dir, &input.certificate_pem, &input.private_key_pem)
+                    certificates::import(&dir, &input.certificate_pem, &input.private_key_pem)
                 })
                 .await
                 .map_err(|_| internal())?
@@ -920,9 +910,7 @@ async fn api(
         ("POST", "/api/cache/invalidate") => {
             let input: cache::Invalidate = decode(body)?;
             let (name, kind, scope) = input.selection().map_err(invalid)?;
-            let _permit = shared
-                .protected_mutation_permit(headers, &transport)
-                .await?;
+            let _permit = shared.protected_mutation_permit(headers, &transport)?;
             let manager = shared.manager.lock().await;
             let resolver = manager
                 .resolver()
@@ -939,9 +927,9 @@ async fn api(
             Ok(json!({"removed":removed,"cache_token":cache.invalidation_token()}))
         }
         ("GET", "/api/config") => {
-            let manager = shared.manager.lock().await;
-            let saved = manager.saved.as_ref().ok_or_else(internal)?;
-            let has_backup = saved.previous.is_some() && manager.rollback_error.is_none();
+            let view = shared.observation.snapshot();
+            let saved = view.saved.as_ref().ok_or_else(internal)?;
+            let has_backup = saved.previous.is_some() && view.rollback_error.is_none();
             Ok(json!({"toml":saved.toml,"revision":saved.revision,"has_backup":has_backup}))
         }
         ("POST", "/api/config/parse") => {
@@ -957,8 +945,8 @@ async fn api(
                 .await
                 .map_err(|_| internal())?
                 .map_err(invalid)?;
-            let manager = shared.manager.lock().await;
-            preview["transport_change"] = manager
+            preview["transport_change"] = shared
+                .observation
                 .transport_change(preview["toml"].as_str().expect("preview TOML"), host)
                 .map_err(invalid)?;
             Ok(preview)
@@ -967,25 +955,20 @@ async fn api(
             let document: Document = decode(body)?;
             let (restart_required, change, validation) = {
                 let manager = shared.manager.lock().await;
+                let validation = manager.validation(&document.toml).map_err(invalid)?;
                 let change = manager
-                    .transport_change(&document.toml, host)
+                    .observation
+                    .transport_change_for(validation.config(), host)
                     .map_err(invalid)?;
-                (
-                    manager
-                        .change_impact(&document.toml)
-                        .map_err(invalid)?
-                        .restart_required(),
-                    change,
-                    manager.validation(&document.toml).map_err(invalid)?,
-                )
+                (validation.impact().restart_required(), change, validation)
             };
             validation.run(document.toml).await.map_err(invalid)?;
             Ok(json!({"valid":true,"restart_required":restart_required,"transport_change":change}))
         }
         ("POST", "/api/config/rollback/preview") => {
             let input: RollbackPreview = decode(body)?;
-            let manager = shared.manager.lock().await;
-            let saved = manager.saved.as_ref().ok_or_else(internal)?;
+            let view = shared.observation.snapshot();
+            let saved = view.saved.as_ref().ok_or_else(internal)?;
             if saved.revision != input.revision {
                 return Err(error(
                     StatusCode::CONFLICT,
@@ -1000,7 +983,10 @@ async fn api(
                     "No previous configuration",
                 )
             })?;
-            let change = manager.transport_change(previous, host).map_err(invalid)?;
+            let change = shared
+                .observation
+                .transport_change(previous, host)
+                .map_err(invalid)?;
             Ok(json!({"revision":input.revision,"transport_change":change}))
         }
         ("PUT", "/api/config") | ("POST", "/api/config/rollback") => {
@@ -1011,9 +997,7 @@ async fn api(
                 let r: Change = decode(body)?;
                 (Some(r.toml), r.revision, r.allow_http_downgrade)
             };
-            let permit = shared
-                .protected_mutation_permit(headers, &transport)
-                .await?;
+            let permit = shared.protected_mutation_permit(headers, &transport)?;
             let host = host.to_owned();
             tokio::spawn(async move {
                 let _permit = permit;
@@ -1155,7 +1139,7 @@ async fn handle_inner(
         && let Some(asset) = assets::find(path)
     {
         let widget = path == "/"
-            && turnstile::document_needs_widget(&shared, &transport, peer, &parts.headers).await;
+            && turnstile::document_needs_widget(&shared, &transport, peer, &parts.headers);
         let mut response = if path == "/" {
             assets::document(&parts, widget)
         } else {
@@ -1446,9 +1430,7 @@ fn start_signal_reload(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
             return;
         };
         if shared
-            .manager
-            .lock()
-            .await
+            .observation
             .updates
             .frozen
             .load(std::sync::atomic::Ordering::Acquire)
@@ -1500,12 +1482,12 @@ mod tests {
             address,
         });
         let updates = manager.lock().await.updates.clone();
-        let permit = shared.mutation_permit().await.unwrap();
-        assert_eq!(shared.mutation_permit().await.unwrap_err().1, "BUSY");
+        let permit = shared.mutation_permit().unwrap();
+        assert_eq!(shared.mutation_permit().unwrap_err().1, "BUSY");
         updates.frozen.store(true, Ordering::Release);
         drop(permit);
         assert_eq!(
-            shared.mutation_permit().await.unwrap_err().1,
+            shared.mutation_permit().unwrap_err().1,
             "update_in_progress"
         );
         let transport = active.lock().unwrap().snapshot.clone();
@@ -1694,24 +1676,31 @@ mod tests {
     #[tokio::test]
     async fn session_waiting_on_manager_rejects_replaced_realm() {
         use axum::http::HeaderMap;
+        use futures_util::FutureExt;
         use std::{
             sync::{Arc, Mutex},
             task::Poll,
         };
         let temp = tempfile::tempdir().unwrap();
         let address = "127.0.0.1:3000".parse().unwrap();
+        let store = super::Store::open(&temp.path().join("state")).unwrap();
+        store
+            .save(&super::Stored {
+                username: "admin".into(),
+                password_hash: super::store::hash_password("local-unit-test-password").unwrap(),
+                toml: "listen='127.0.0.1:0'\nquery_timeout_ms=200\ntcp_io_timeout_ms=500\nshutdown_grace_ms=100\nmax_inflight=16\nmax_tcp_connections=8\n[upstreams]\nservers=['127.0.0.1:9']\n".into(),
+                previous: None,
+                revision: 1,
+            })
+            .unwrap();
         let active = Arc::new(Mutex::new(super::Active {
             snapshot: Arc::new(super::Snapshot::initial()),
             sessions: Vec::new(),
         }));
         let manager = Arc::new(tokio::sync::Mutex::new(
-            super::Manager::open(
-                super::Store::open(&temp.path().join("state")).unwrap(),
-                address,
-                active.clone(),
-            )
-            .await
-            .unwrap(),
+            super::Manager::open(store, address, active.clone())
+                .await
+                .unwrap(),
         ));
         let shared = Arc::new(super::Shared {
             filter_tasks: tokio::sync::Mutex::new(tokio::task::JoinSet::new()),
@@ -1728,9 +1717,15 @@ mod tests {
         });
         let old = active.lock().unwrap().snapshot.clone();
         let headers = HeaderMap::new();
-        let mut cookie = None;
+        let mut session_cookie = None;
+        let mut login_cookie = None;
+        let login_body = serde_json::to_vec(
+            &serde_json::json!({"username":"admin","password":"local-unit-test-password"}),
+        )
+        .unwrap();
+
         let guard = manager.lock().await;
-        let future = super::api(
+        let session_view = super::api(
             shared.clone(),
             old.clone(),
             super::ApiRequest {
@@ -1740,23 +1735,57 @@ mod tests {
                 headers: &headers,
                 body: &[],
             },
-            &mut cookie,
+            &mut session_cookie,
+        )
+        .now_or_never()
+        .expect("GET /api/session must not block on Manager mutex")
+        .unwrap();
+        assert_eq!(session_view["setup_required"], false);
+
+        let login = super::api(
+            shared.clone(),
+            old.clone(),
+            super::ApiRequest {
+                peer: address,
+                method: "POST",
+                path: "/api/login",
+                headers: &headers,
+                body: &login_body,
+            },
+            &mut login_cookie,
         );
-        tokio::pin!(future);
-        assert!(matches!(
-            futures_util::poll!(future.as_mut()),
-            Poll::Pending
-        ));
+        tokio::pin!(login);
+        assert!(matches!(futures_util::poll!(login.as_mut()), Poll::Pending));
+
         let mut replacement = super::Snapshot::initial();
         replacement.realm = 1;
         active.lock().unwrap().snapshot = Arc::new(replacement);
+
+        let stale_session = super::api(
+            shared.clone(),
+            old.clone(),
+            super::ApiRequest {
+                peer: address,
+                method: "GET",
+                path: "/api/session",
+                headers: &headers,
+                body: &[],
+            },
+            &mut session_cookie,
+        )
+        .now_or_never()
+        .expect("GET /api/session must reject replaced realm immediately")
+        .unwrap_err();
+        assert_eq!(stale_session.1, "TRANSPORT_CHANGED");
+
         drop(guard);
-        let error = future.await.unwrap_err();
+        let error = login.await.unwrap_err();
         assert_eq!(error.1, "TRANSPORT_CHANGED");
         assert!(matches!(
             shared.session(&old),
             Err(super::ApiError(_, "TRANSPORT_CHANGED", _))
         ));
+        manager.lock().await.terminal_shutdown(true).await;
     }
 
     #[tokio::test]

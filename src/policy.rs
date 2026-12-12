@@ -73,6 +73,12 @@ pub struct LocalRules {
     variants: Arc<[BlockResponse]>,
     digest: [u8; 32],
 }
+impl PartialEq for LocalRules {
+    fn eq(&self, other: &Self) -> bool {
+        self.rules == other.rules
+    }
+}
+impl Eq for LocalRules {}
 
 fn split_rule(rule: &str, group: Group) -> Result<(&str, Option<BlockResponse>)> {
     ensure!(rule.trim() == rule, "leading or trailing whitespace");

@@ -2830,8 +2830,19 @@ async fn disconnected_transaction(stop_management: bool) {
         let _udp = UdpSocket::bind(candidate_address).await.unwrap();
         return;
     }
-    let saved = server.config(&token).await;
-    assert_eq!(saved["revision"], 2);
+    let saved = timeout(DEADLINE, async {
+        loop {
+            let saved = server.config(&token).await;
+            if saved["revision"] == 2 {
+                break saved;
+            }
+            assert_eq!(saved["revision"], 1);
+            assert_eq!(saved["toml"], original);
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(saved["toml"], next);
     let disk: Value =
         serde_json::from_slice(&std::fs::read(directory.join("state.json")).unwrap()).unwrap();

@@ -186,7 +186,7 @@ async fn run_loop(
     read_status: impl Fn() -> Result<ipc::PublicStatus> + Clone + Send + 'static,
     runtime_dir: &std::path::Path,
 ) {
-    let coordinator = shared.manager.lock().await.updates.clone();
+    let coordinator = shared.observation.updates.clone();
     let mut launched = None;
     let mut sequence = 0u64;
     let mut last_receipt = None;
@@ -210,8 +210,7 @@ async fn run_loop(
             let result = reconcile(&coordinator, status.as_ref()).await;
             log_change("reconcile", &mut reconcile_error, result);
             if !coordinator.frozen.load(Ordering::Acquire) {
-                let filters = shared.manager.lock().await.filters.clone();
-                filters.thaw().await;
+                shared.observation.filters.thaw().await;
             }
         }
         if let Some(status) = &status
@@ -401,9 +400,9 @@ async fn heartbeat(
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("invocation unavailable"))?;
     ensure!(identity == &pending.identity, "launch_identity_mismatch");
-    let manager = shared.manager.lock().await;
-    let health = manager.services.health.snapshot();
-    let storage = manager.services.storage.status();
+    let view = shared.observation.snapshot();
+    let health = shared.observation.services.health.snapshot();
+    let storage = shared.observation.services.storage.status();
     *sequence = sequence
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("health sequence exhausted"))?;
@@ -411,9 +410,9 @@ async fn heartbeat(
         operation_id: pending.operation_id.clone(),
         launch_nonce: pending.launch_nonce.clone(),
         identity: identity.clone(),
-        config_revision: manager.saved.as_ref().map_or(0, |s| s.revision),
+        config_revision: view.revision(),
         dns_generation: health.generation,
-        dns_ready: manager.resolver().is_some() && health.ready,
+        dns_ready: view.dns_ready(&health),
         storage_healthy: storage.health == "healthy",
         storage_settings_applied: !storage.capacity_pending
             && storage.configured_revision == storage.applied_revision,
@@ -421,7 +420,6 @@ async fn heartbeat(
         pid: std::process::id(),
         invocation_id: invocation.clone(),
     };
-    drop(manager);
     let bytes = serde_json::to_vec(&receipt)?;
     let runtime_dir = runtime_dir.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -1321,7 +1319,7 @@ mod tests {
             )
             .await
             .unwrap();
-            manager.updates = coordinator.clone();
+            manager.replace_updates_for_test(coordinator.clone());
             let shared = Arc::new(Shared {
                 filter_tasks: tokio::sync::Mutex::new(tokio::task::JoinSet::new()),
                 live: Default::default(),

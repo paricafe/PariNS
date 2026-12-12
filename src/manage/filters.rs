@@ -87,12 +87,12 @@ async fn start(
     authorization: Option<(&HeaderMap, &Snapshot)>,
 ) -> Result<Value, ApiError> {
     let permit = match authorization {
-        Some((headers, transport)) => shared.protected_mutation_permit(headers, transport).await?,
-        None => shared.mutation_permit().await?,
+        Some((headers, transport)) => shared.protected_mutation_permit(headers, transport)?,
+        None => shared.mutation_permit()?,
     };
     tokio::spawn(async move {
         let _permit = permit;
-        let filters = shared.manager.lock().await.filters.clone();
+        let filters = shared.observation.filters.clone();
         let request = request(filters.config_revision());
         let mut tasks = shared.filter_tasks.lock().await;
         while tasks.try_join_next().is_some() {}
@@ -104,13 +104,7 @@ async fn start(
                 let result = async {
                     let candidate = filters.execute(work).await?;
                     let _permit = control.mutation.acquire().await?;
-                    let frozen = control
-                        .manager
-                        .lock()
-                        .await
-                        .updates
-                        .frozen
-                        .load(Ordering::Acquire);
+                    let frozen = control.observation.updates.frozen.load(Ordering::Acquire);
                     anyhow::ensure!(
                         !frozen,
                         crate::filter_subscriptions::service::Failure {
@@ -148,13 +142,15 @@ pub(super) async fn run(shared: Arc<Shared>, mut stop: tokio::sync::watch::Recei
         if *stop.borrow() {
             return;
         }
-        let request = {
-            let manager = shared.manager.lock().await;
-            if manager.saved.is_some() && !manager.updates.frozen.load(Ordering::Acquire) {
-                manager.filters.next_due(crate::clock::unix_secs())
-            } else {
-                None
-            }
+        let request = if shared.observation.snapshot().saved.is_some()
+            && !shared.observation.updates.frozen.load(Ordering::Acquire)
+        {
+            shared
+                .observation
+                .filters
+                .next_due(crate::clock::unix_secs())
+        } else {
+            None
         };
         if let Some(request) = request {
             let _ = start(shared.clone(), move |_| request, None).await;

@@ -8,7 +8,20 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeImpact {
+    UpdatesOnly,
+    Hot { replace_cache: bool },
+    Restart,
+}
+
+impl ChangeImpact {
+    pub fn restart_required(self) -> bool {
+        self == Self::Restart
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub listen: SocketAddr,
@@ -88,13 +101,13 @@ impl Default for UpdatesConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WebConfig {
     pub public_host: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DohConfig {
     pub listen: SocketAddr,
@@ -137,13 +150,13 @@ pub fn public_host(value: &str) -> Result<String> {
     Ok(name)
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct MetricsConfig {
     pub interval_secs: u64,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct CoalescingConfig {
     pub enabled: bool,
@@ -165,7 +178,7 @@ pub(crate) const MAX_CACHE_ENTRIES: usize = 16 * 1024 * 1024;
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024 * 1024;
 const MAX_CACHE_TTL_SECS: u32 = 604_800;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct CacheConfig {
     pub persistence: CachePersistenceConfig,
@@ -200,7 +213,7 @@ impl Default for CachePersistenceConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct PrefetchConfig {
     pub enabled: bool,
@@ -224,7 +237,7 @@ impl Default for PrefetchConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct StaleConfig {
     pub enabled: bool,
@@ -242,7 +255,7 @@ impl Default for StaleConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct EcsSharingConfig {
     pub enabled: bool,
@@ -260,7 +273,7 @@ impl Default for EcsSharingConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct CacheRule {
     pub name: String,
@@ -294,7 +307,7 @@ impl Default for CacheConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct EcsConfig {
     pub enabled: bool,
@@ -509,6 +522,175 @@ impl Config {
         }
         Ok(())
     }
+
+    pub fn classify_change(&self, next: &Self, running: bool) -> ChangeImpact {
+        let (self_restart, self_hot, self_cache, _self_updates) = self.change_partitions();
+        let (next_restart, next_hot, next_cache, _next_updates) = next.change_partitions();
+        if self_restart != next_restart {
+            return ChangeImpact::Restart;
+        }
+        let replace_cache = self_cache != next_cache;
+        let hot_changed = replace_cache || self_hot != next_hot;
+        if !hot_changed {
+            return ChangeImpact::UpdatesOnly;
+        }
+        if running {
+            ChangeImpact::Hot { replace_cache }
+        } else {
+            ChangeImpact::Restart
+        }
+    }
+
+    fn change_partitions(
+        &self,
+    ) -> (
+        RestartPartition<'_>,
+        HotPartition<'_>,
+        CacheBehaviorPartition<'_>,
+        &UpdatesConfig,
+    ) {
+        let Self {
+            listen,
+            upstreams,
+            resolution,
+            recursion,
+            query_log,
+            storage,
+            statistics,
+            updates,
+            query_timeout_ms,
+            tcp_io_timeout_ms,
+            shutdown_grace_ms,
+            max_inflight,
+            max_tcp_connections,
+            source_limits,
+            ecs,
+            cache,
+            filter,
+            filter_subscriptions,
+            coalescing,
+            metrics,
+            dot,
+            doh,
+            doq,
+            web,
+            filter_file,
+            admin_listen,
+        } = self;
+        let CacheConfig {
+            persistence: cache_persistence,
+            enabled: cache_enabled,
+            max_entries,
+            max_bytes,
+            max_variants,
+            max_ttl_secs,
+            negative_ttl_cap_secs,
+            servfail_ttl_secs,
+            shards,
+            negative_percent,
+            prefetch,
+            stale,
+            ecs_sharing,
+            rules,
+        } = cache;
+        (
+            RestartPartition {
+                listen,
+                upstreams,
+                resolution,
+                recursion,
+                query_timeout_ms,
+                tcp_io_timeout_ms,
+                shutdown_grace_ms,
+                max_inflight,
+                max_tcp_connections,
+                source_limits,
+                ecs,
+                coalescing,
+                metrics,
+                dot,
+                doh,
+                doq,
+                web,
+                admin_listen,
+            },
+            HotPartition {
+                query_log,
+                storage,
+                statistics,
+                filter,
+                filter_file,
+                filter_subscriptions,
+                cache_persistence,
+            },
+            CacheBehaviorPartition {
+                cache_enabled,
+                max_entries,
+                max_bytes,
+                max_variants,
+                max_ttl_secs,
+                negative_ttl_cap_secs,
+                servfail_ttl_secs,
+                shards,
+                negative_percent,
+                prefetch,
+                stale,
+                ecs_sharing,
+                rules,
+            },
+            updates,
+        )
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct RestartPartition<'a> {
+    listen: &'a SocketAddr,
+    upstreams: &'a crate::upstreams::Settings,
+    resolution: &'a ResolutionConfig,
+    recursion: &'a crate::recursion::Settings,
+    query_timeout_ms: &'a u64,
+    tcp_io_timeout_ms: &'a u64,
+    shutdown_grace_ms: &'a u64,
+    max_inflight: &'a usize,
+    max_tcp_connections: &'a usize,
+    source_limits: &'a crate::limits::Settings,
+    ecs: &'a EcsConfig,
+    coalescing: &'a CoalescingConfig,
+    metrics: &'a MetricsConfig,
+    dot: &'a Option<crate::tls::ListenerConfig>,
+    doh: &'a Option<DohConfig>,
+    doq: &'a Option<crate::tls::ListenerConfig>,
+    web: &'a Option<WebConfig>,
+    admin_listen: &'a Option<SocketAddr>,
+}
+
+#[derive(PartialEq, Eq)]
+struct HotPartition<'a> {
+    query_log: &'a crate::query_log::Settings,
+    storage: &'a crate::storage::Settings,
+    statistics: &'a crate::storage::StatisticsSettings,
+    filter: &'a crate::policy::LocalRules,
+    filter_file: &'a Option<PathBuf>,
+    filter_subscriptions: &'a crate::filter_subscriptions::settings::Settings,
+    cache_persistence: &'a CachePersistenceConfig,
+}
+
+#[derive(PartialEq, Eq)]
+struct CacheBehaviorPartition<'a> {
+    cache_enabled: &'a bool,
+    max_entries: &'a usize,
+    max_bytes: &'a usize,
+    max_variants: &'a usize,
+    max_ttl_secs: &'a u32,
+    negative_ttl_cap_secs: &'a u32,
+    servfail_ttl_secs: &'a u32,
+    shards: &'a usize,
+    negative_percent: &'a u8,
+    prefetch: &'a PrefetchConfig,
+    stale: &'a StaleConfig,
+    ecs_sharing: &'a EcsSharingConfig,
+    rules: &'a Vec<CacheRule>,
 }
 
 #[cfg(test)]
@@ -785,5 +967,105 @@ mod tests {
             "subscription_memory_limit"
         );
         assert!(!root.path().join("filter-subscriptions").exists());
+    }
+
+    #[test]
+    fn classify_change_partitions_all_sections_and_treats_explicit_defaults_as_updates_only() {
+        let minimal = "listen = '127.0.0.1:5353'\nquery_timeout_ms = 2000\ntcp_io_timeout_ms = 5000\nshutdown_grace_ms = 3000\nmax_inflight = 256\nmax_tcp_connections = 64\n[upstreams]\nservers = ['udp://127.0.0.1:5354']\n";
+        let base = Config::parse(minimal).unwrap();
+        let example_with_updates = Config::parse(&format!(
+            "# comment\n{}",
+            EXAMPLE.replacen(
+                "auto_check = true\ncheck_interval_hours = 6",
+                "auto_check = false\ncheck_interval_hours = 24",
+                1
+            )
+        ))
+        .unwrap();
+        for running in [true, false] {
+            assert_eq!(
+                base.classify_change(&Config::parse(EXAMPLE).unwrap(), running),
+                ChangeImpact::UpdatesOnly
+            );
+            assert_eq!(
+                base.classify_change(&example_with_updates, running),
+                ChangeImpact::UpdatesOnly
+            );
+        }
+
+        for section in [
+            "[storage]\nflush_interval_ms = 500\n",
+            "[query_log]\nenabled = true\n",
+            "[statistics]\nretention_secs = 3600\n",
+            "[filter]\nenabled = true\nblock_exact = ['blocked.test']\n",
+            "filter_file = 'rules.toml'\n",
+            "[filter_subscriptions]\nenabled = false\n",
+            "[cache.persistence]\nenabled = false\n",
+        ] {
+            let text = if section.starts_with('[') {
+                format!("{minimal}\n{section}")
+            } else {
+                format!("{section}{minimal}")
+            };
+            let next = Config::parse(&text).unwrap();
+            assert_eq!(
+                base.classify_change(&next, true),
+                ChangeImpact::Hot {
+                    replace_cache: false
+                },
+                "{section}"
+            );
+            assert_eq!(
+                base.classify_change(&next, false),
+                ChangeImpact::Restart,
+                "{section}"
+            );
+        }
+
+        for section in [
+            "[cache]\nmax_entries = 1024\n",
+            "[cache]\nservfail_ttl_secs = 10\n",
+            "[cache.prefetch]\nenabled = true\n",
+            "[cache.stale]\nenabled = true\n",
+            "[cache.ecs_sharing]\nenabled = true\n",
+            "[[cache.rules]]\nname = 'example.test'\nbypass = true\n",
+        ] {
+            let next = Config::parse(&format!("{minimal}\n{section}")).unwrap();
+            assert_eq!(
+                base.classify_change(&next, true),
+                ChangeImpact::Hot {
+                    replace_cache: true
+                },
+                "{section}"
+            );
+            assert_eq!(
+                base.classify_change(&next, false),
+                ChangeImpact::Restart,
+                "{section}"
+            );
+        }
+
+        for mutator in [
+            |c: &mut Config| c.listen = "127.0.0.1:5354".parse().unwrap(),
+            |c: &mut Config| c.query_timeout_ms += 1,
+            |c: &mut Config| c.source_limits.enabled = true,
+            |c: &mut Config| c.ecs.enabled = true,
+            |c: &mut Config| c.coalescing.enabled = false,
+            |c: &mut Config| c.metrics.interval_secs = 15,
+            |c: &mut Config| {
+                c.web = Some(WebConfig {
+                    public_host: "dns.test".into(),
+                });
+            },
+            |c: &mut Config| c.admin_listen = Some("127.0.0.1:9100".parse().unwrap()),
+            |c: &mut Config| c.resolution.mode = ResolutionMode::Recursive,
+            |c: &mut Config| c.recursion.max_depth = 12,
+            |c: &mut Config| c.upstreams.prefer_h3 = true,
+        ] {
+            let mut next = base.clone();
+            mutator(&mut next);
+            assert_eq!(base.classify_change(&next, true), ChangeImpact::Restart);
+            assert_eq!(base.classify_change(&next, false), ChangeImpact::Restart);
+        }
     }
 }

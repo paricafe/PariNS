@@ -272,9 +272,24 @@ async fn turnstile_is_checked_before_the_password_except_from_loopback() {
         json!({"turnstile": {"site_key": "0x4AAAAAAA-site", "action": "login"}, "turnstile_skipped": false})
     );
     let transport = shared.active.lock().unwrap().snapshot.clone();
-    assert!(document_needs_widget(&shared, &transport, peer(remote), &host()).await);
-    assert!(!document_needs_widget(&shared, &transport, peer(remote), &headers).await);
-    assert!(!document_needs_widget(&shared, &transport, peer(LOCAL), &host()).await);
+    assert!(document_needs_widget(
+        &shared,
+        &transport,
+        peer(remote),
+        &host()
+    ));
+    assert!(!document_needs_widget(
+        &shared,
+        &transport,
+        peer(remote),
+        &headers
+    ));
+    assert!(!document_needs_widget(
+        &shared,
+        &transport,
+        peer(LOCAL),
+        &host()
+    ));
 
     assert_eq!(
         login(&shared, remote, None).await.unwrap_err().1,

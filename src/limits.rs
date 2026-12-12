@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 const TOKEN: u64 = 1_000_000_000;
 const RECLAIM_SCAN: usize = 16;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub enabled: bool,

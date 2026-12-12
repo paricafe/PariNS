@@ -681,10 +681,16 @@ async fn credential_rotation_protected_admission_rechecks_session_and_transport_
         let transport = shared.active.lock().unwrap().snapshot.clone();
         shared.authorized(&headers, &transport).unwrap();
         let guard = shared.manager.lock().await;
-        let admission = shared.protected_mutation_permit(&headers, &transport);
-        tokio::pin!(admission);
+        let rotating = request(
+            &shared,
+            &headers,
+            "POST",
+            "/api/account/credentials",
+            rotation(),
+        );
+        tokio::pin!(rotating);
         assert!(matches!(
-            futures_util::poll!(admission.as_mut()),
+            futures_util::poll!(rotating.as_mut()),
             Poll::Pending
         ));
         if change_realm {
@@ -696,7 +702,7 @@ async fn credential_rotation_protected_admission_rechecks_session_and_transport_
         }
         drop(guard);
         assert_eq!(
-            admission.await.unwrap_err().1,
+            rotating.await.unwrap_err().1,
             if change_realm {
                 "TRANSPORT_CHANGED"
             } else {
@@ -720,9 +726,7 @@ async fn credential_rotation_rejects_old_session_paused_before_mutation_admissio
         control.authorized(&caller_headers, &transport).unwrap();
         checked.send(()).unwrap();
         resumed.await.unwrap();
-        control
-            .protected_mutation_permit(&caller_headers, &transport)
-            .await
+        control.protected_mutation_permit(&caller_headers, &transport)
     });
     wait.await.unwrap();
     request(
@@ -782,7 +786,6 @@ async fn credential_rotation_keeps_admitted_filter_work_and_manual_update_reques
     let work = {
         let _permit = shared
             .protected_mutation_permit(&headers, &transport)
-            .await
             .unwrap();
         filters
             .begin(WorkRequest::Refresh {
@@ -924,5 +927,183 @@ async fn operations_other_than_configuration_saves_need_no_client_revision() {
     .await
     .unwrap_err();
     assert_eq!((stale.0, stale.1), (StatusCode::CONFLICT, "REVISION"));
+    shared.manager.lock().await.terminal_shutdown(true).await;
+}
+
+#[tokio::test]
+async fn read_and_preview_endpoints_stay_lock_free_while_manager_is_locked() {
+    use futures_util::FutureExt;
+
+    let (_temp, shared, mut headers) = fixture().await;
+    let transport = shared.active.lock().unwrap().snapshot.clone();
+    let remote: SocketAddr = "192.0.2.50:12345".parse().unwrap();
+
+    let throwaway = shared.session(&transport).unwrap();
+    let mut logout_headers = HeaderMap::new();
+    logout_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:3000"));
+    logout_headers.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&format!("parins_session_http={}", throwaway.token)).unwrap(),
+    );
+    logout_headers.insert(
+        "x-parins-session",
+        HeaderValue::from_str(&throwaway.binding).unwrap(),
+    );
+
+    let guard = shared.manager.lock().await;
+    assert!(!crate::manage::turnstile::document_needs_widget(
+        &shared,
+        &transport,
+        remote,
+        &HeaderMap::new(),
+    ));
+    for (method, path, request_headers, body) in [
+        ("GET", "/api/session", &headers, json!(null)),
+        ("GET", "/api/login/options", &headers, json!(null)),
+        ("POST", "/api/logout", &logout_headers, json!(null)),
+        ("GET", "/api/account", &headers, json!(null)),
+        ("GET", "/api/account/turnstile", &headers, json!(null)),
+        ("GET", "/api/config", &headers, json!(null)),
+        ("GET", "/api/status", &headers, json!(null)),
+        (
+            "POST",
+            "/api/config/rollback/preview",
+            &headers,
+            json!({"revision": 2}),
+        ),
+    ] {
+        request(&shared, request_headers, method, path, body)
+            .now_or_never()
+            .unwrap_or_else(|| panic!("{method} {path} must not block on Manager mutex"))
+            .unwrap_or_else(|err| panic!("{method} {path} failed: {err:?}"));
+    }
+
+    let saved = request(&shared, &headers, "GET", "/api/config", json!(null))
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        request(
+            &shared,
+            &headers,
+            "POST",
+            "/api/config/preview",
+            json!({
+                "toml": saved["toml"],
+                "changes": {"query_timeout_ms": 250}
+            }),
+        ),
+    )
+    .await
+    .expect("POST /api/config/preview must not block on Manager mutex")
+    .unwrap();
+    drop(guard);
+
+    request(
+        &shared,
+        &headers,
+        "POST",
+        "/api/account/credentials",
+        json!({
+            "current_password": PASSWORD,
+            "username": "operator",
+            "new_password": REPLACEMENT
+        }),
+    )
+    .await
+    .unwrap();
+
+    let session = shared.session(&transport).unwrap();
+    headers.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&format!("parins_session_http={}", session.token)).unwrap(),
+    );
+    headers.insert(
+        "x-parins-session",
+        HeaderValue::from_str(&session.binding).unwrap(),
+    );
+
+    let guard = shared.manager.lock().await;
+    let account = request(&shared, &headers, "GET", "/api/account", json!(null))
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(account["username"], "operator");
+    drop(guard);
+
+    request(
+        &shared,
+        &headers,
+        "POST",
+        "/api/account/turnstile",
+        json!({
+            "current_password": REPLACEMENT,
+            "turnstile": {
+                "site_key": "1x00000000000000000000AA",
+                "secret_key": "1x0000000000000000000000000000000AA"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    let session = shared.session(&transport).unwrap();
+    headers.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&format!("parins_session_http={}", session.token)).unwrap(),
+    );
+    headers.insert(
+        "x-parins-session",
+        HeaderValue::from_str(&session.binding).unwrap(),
+    );
+
+    let guard = shared.manager.lock().await;
+    assert!(crate::manage::turnstile::document_needs_widget(
+        &shared,
+        &transport,
+        remote,
+        &HeaderMap::new(),
+    ));
+    let mut remote_headers = HeaderMap::new();
+    remote_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:3000"));
+    let mut cookie = None;
+    let login_options = api(
+        shared.clone(),
+        transport.clone(),
+        ApiRequest {
+            peer: remote,
+            method: "GET",
+            path: "/api/login/options",
+            headers: &remote_headers,
+            body: &[],
+        },
+        &mut cookie,
+    )
+    .now_or_never()
+    .expect("GET /api/login/options must not block on Manager mutex")
+    .unwrap();
+    assert_eq!(
+        login_options["turnstile"]["site_key"],
+        "1x00000000000000000000AA"
+    );
+    assert_eq!(login_options["turnstile_skipped"], false);
+    let turnstile_view = request(
+        &shared,
+        &headers,
+        "GET",
+        "/api/account/turnstile",
+        json!(null),
+    )
+    .now_or_never()
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        turnstile_view["turnstile"]["site_key"],
+        "1x00000000000000000000AA"
+    );
+    assert_eq!(turnstile_view["turnstile"]["test_keys"], "pass");
+    drop(guard);
+
     shared.manager.lock().await.terminal_shutdown(true).await;
 }

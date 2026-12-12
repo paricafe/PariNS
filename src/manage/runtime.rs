@@ -8,12 +8,13 @@ use super::{
     store::{MAX_CONFIG, Store, Stored},
     transport::Snapshot,
 };
+pub(super) use crate::config::ChangeImpact;
 use crate::resolver::ForcedShutdown;
 use crate::runtime_health::State as HealthState;
 use crate::{
     cache::persistence::SnapshotReport,
     cache_persistence::{CachePersistence, ConsumedSnapshot},
-    config::{CacheConfig, Config},
+    config::Config,
     runtime_services::RuntimeServices,
     server::Server,
     storage::RuntimeSettings,
@@ -157,6 +158,7 @@ pub(super) struct Manager {
     cache_ready: bool,
     pub store: Arc<Store>,
     pub saved: Option<Stored>,
+    saved_config: Option<Arc<Config>>,
     pub turnstile: super::turnstile::State,
     running: Option<Running>,
     phase: Phase,
@@ -188,18 +190,16 @@ pub(super) struct Validation {
     filters: Arc<crate::filter_subscriptions::service::Service>,
     revision: u64,
     impact: ChangeImpact,
+    config: Config,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ChangeImpact {
-    UpdatesOnly,
-    Hot { replace_cache: bool },
-    Restart,
-}
+impl Validation {
+    pub fn impact(&self) -> ChangeImpact {
+        self.impact
+    }
 
-impl ChangeImpact {
-    pub fn restart_required(self) -> bool {
-        self == Self::Restart
+    pub fn config(&self) -> &Config {
+        &self.config
     }
 }
 
@@ -260,7 +260,7 @@ impl std::error::Error for RevisionChanged {}
 impl Validation {
     pub async fn run(self, toml: String) -> Result<Config> {
         if self.impact == ChangeImpact::UpdatesOnly {
-            return Config::parse_in(&toml, &self.dir);
+            return Ok(self.config);
         }
         let config = prepare(self.dir, self.address, toml).await?.0;
         let local = config.local_policy_source();
@@ -312,6 +312,7 @@ impl Manager {
             .as_ref()
             .map(|saved| Config::parse_in(&saved.toml, &store.dir))
             .transpose()?;
+        let saved_config = config.clone().map(Arc::new);
         let settings = config
             .as_ref()
             .map(RuntimeSettings::from_config)
@@ -402,6 +403,8 @@ impl Manager {
             active.lock().unwrap().snapshot = Arc::new(snapshot);
         }
         let observation = super::observation::Observation::new(
+            store.dir.clone(),
+            address,
             services.clone(),
             active.clone(),
             filters.clone(),
@@ -417,6 +420,7 @@ impl Manager {
             cache_ready,
             store: Arc::new(store),
             saved,
+            saved_config,
             turnstile,
             running: None,
             phase: Phase::Stable,
@@ -438,10 +442,24 @@ impl Manager {
         Ok(this)
     }
 
-    fn observation_metadata(&self) -> super::observation::Metadata {
-        super::observation::Metadata {
+    fn observation_view(&self) -> super::observation::CommittedView {
+        super::observation::CommittedView {
             phase: self.phase,
-            revision: self.saved.as_ref().map_or(0, |s| s.revision),
+            saved: self.saved.as_ref().map(|s| {
+                Arc::new(super::observation::CommittedSaved {
+                    username: s.username.clone(),
+                    toml: s.toml.clone(),
+                    previous: s.previous.clone(),
+                    revision: s.revision,
+                    updates: self
+                        .saved_config
+                        .as_ref()
+                        .expect("saved configuration parsed")
+                        .updates
+                        .clone(),
+                })
+            }),
+            turnstile: self.turnstile.public_view(),
             generation: self.generation,
             last_error: self.last_error.clone(),
             rollback_error: self.rollback_error.clone(),
@@ -457,20 +475,23 @@ impl Manager {
         }
     }
 
-    fn publish_observation(&self) {
-        self.observation.publish(self.observation_metadata());
+    pub(super) fn publish_observation(&self) {
+        self.observation.publish(self.observation_view());
     }
 
     #[cfg(test)]
     pub fn status(&self) -> serde_json::Value {
-        self.observation.render(&self.observation_metadata())
+        self.observation.render(&self.observation_view())
+    }
+
+    #[cfg(test)]
+    pub(super) fn replace_updates_for_test(&mut self, updates: Arc<super::updates::Coordinator>) {
+        self.updates = updates.clone();
+        self.observation = self.observation.with_updates(updates);
     }
 
     pub fn transport_change(&self, toml: &str, request_host: &str) -> Result<Value> {
-        let config = Config::parse_in(toml, &self.store.dir)?;
-        let candidate = Snapshot::describe(&config, self.address)?;
-        let current = self.active.lock().unwrap().snapshot.clone();
-        Ok(current.change(&candidate, request_host, self.address))
+        self.observation.transport_change(toml, request_host)
     }
 
     fn certificate_status(&self) -> Value {
@@ -607,63 +628,29 @@ impl Manager {
             .map(|r| &r.resolver)
     }
 
-    fn updates_only(&self, next: &str) -> Result<bool> {
-        let Some(saved) = &self.saved else {
-            return Ok(false);
-        };
-        let mut original: toml::Table = toml::from_str(&saved.toml)?;
-        let mut candidate: toml::Table = toml::from_str(next)?;
-        original.remove("updates");
-        candidate.remove("updates");
-        Ok(original == candidate)
-    }
-
     pub fn change_impact(&self, next: &str) -> Result<ChangeImpact> {
-        if self.updates_only(next)? {
-            return Ok(ChangeImpact::UpdatesOnly);
-        }
-        let config = Config::parse(next)?;
-        Ok(self
-            .hot_change(next, &config.cache)
-            .unwrap_or(ChangeImpact::Restart))
+        let next = Config::parse_in(next, &self.store.dir)?;
+        Ok(self.classify_config(&next))
     }
 
-    fn hot_change(&self, next: &str, next_cache: &CacheConfig) -> Option<ChangeImpact> {
-        let running = self.running.as_ref().filter(|r| !r.task.is_finished())?;
-        let previous = self.saved.as_ref()?;
-        let split = |text: &str, cache: &CacheConfig| -> Option<(toml::Table, Value)> {
-            let mut table: toml::Table = toml::from_str(text).ok()?;
-            for field in [
-                "storage",
-                "query_log",
-                "statistics",
-                "updates",
-                "filter",
-                "filter_file",
-                "filter_subscriptions",
-                "cache",
-            ] {
-                table.remove(field);
-            }
-            let mut cache = serde_json::to_value(cache).ok()?;
-            cache.as_object_mut()?.remove("persistence");
-            Some((table, cache))
+    fn classify_config(&self, next: &Config) -> ChangeImpact {
+        let Some(saved) = &self.saved_config else {
+            return ChangeImpact::Restart;
         };
-        let (original, old) = split(&previous.toml, &running.config.cache)?;
-        let (candidate, new) = split(next, next_cache)?;
-        (original == candidate).then_some(ChangeImpact::Hot {
-            replace_cache: old != new,
-        })
+        saved.classify_change(next, self.resolver().is_some())
     }
 
     pub fn validation(&self, toml: &str) -> Result<Validation> {
         ensure!(toml.len() <= MAX_CONFIG, "configuration exceeds 256 KiB");
+        let config = Config::parse_in(toml, &self.store.dir)?;
+        let impact = self.classify_config(&config);
         Ok(Validation {
             dir: self.store.dir.clone(),
             address: self.address,
             filters: self.filters.clone(),
             revision: self.saved.as_ref().map_or(0, |s| s.revision),
-            impact: self.change_impact(toml)?,
+            impact,
+            config,
         })
     }
 
@@ -874,17 +861,16 @@ impl Manager {
             let copy = next.clone();
             tokio::task::spawn_blocking(move || store.save(&copy)).await??;
             if let Some(running) = &mut self.running {
-                running.config.updates = config.updates;
+                running.config.updates = config.updates.clone();
             }
             self.filters.sync_updates_only(next.revision);
+            self.saved_config = Some(Arc::new(config));
             self.saved = Some(next);
             self.rollback_error = None;
             self.publish_observation();
             return Ok(false);
         };
-        if let Some(ChangeImpact::Hot { replace_cache }) =
-            self.hot_change(&next.toml, &config.cache)
-        {
+        if let ChangeImpact::Hot { replace_cache } = self.classify_config(&config) {
             let store = self.store.clone();
             let saved = next.clone();
             let resolver = self.resolver().expect("running cache-only target").clone();
@@ -896,6 +882,7 @@ impl Manager {
             self.services
                 .storage
                 .publish_settings(RuntimeSettings::from_config(&config), next.revision);
+            self.saved_config = Some(Arc::new(config.clone()));
             self.running
                 .as_mut()
                 .expect("running hot-update target")
@@ -942,6 +929,7 @@ impl Manager {
         let applied = match result {
             Ok(running) => {
                 self.publish(candidate);
+                self.saved_config = Some(Arc::new(running.config.clone()));
                 self.running = Some(running);
                 self.saved = Some(next);
                 self.rollback_error = None;

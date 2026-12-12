@@ -1,6 +1,7 @@
 //! Shared query semantics and one deadline for the complete upstream operation.
 
 use std::{
+    borrow::Cow,
     net::IpAddr,
     sync::{
         Arc, Mutex,
@@ -18,7 +19,7 @@ use crate::{
     ecs::{self, Context},
     filter_subscriptions::handle::PolicyHandle,
     flight::{Answer, Flights, Hold, Role},
-    metrics::{Counter, Metrics, Timer},
+    metrics::{Counter, Guard, Metrics, Timer},
     policy::Policy,
     protocol::{self, Request},
     query_log::{QueryLog, Trace},
@@ -59,7 +60,7 @@ impl Generation {
 }
 
 pub(crate) struct Delivery<'a> {
-    metrics: Option<&'a Metrics>,
+    metrics: Option<Cow<'a, Arc<Metrics>>>,
     log: Option<Box<crate::query_log::Pending<'a>>>,
     delivered: bool,
 }
@@ -72,15 +73,25 @@ impl Delivery<'_> {
         }
     }
 
-    pub(crate) fn defuse(mut self) {
-        self.metrics = None;
-        self.log = None;
+    pub(crate) fn into_owned(mut self) -> Delivery<'static> {
+        assert!(
+            self.log.is_none(),
+            "only synchronous wire hits can move between tasks"
+        );
+        Delivery {
+            metrics: self
+                .metrics
+                .take()
+                .map(|metrics| Cow::Owned(metrics.into_owned())),
+            log: None,
+            delivered: self.delivered,
+        }
     }
 }
 
 impl Drop for Delivery<'_> {
     fn drop(&mut self) {
-        if let Some(metrics) = self.metrics {
+        if let Some(metrics) = &self.metrics {
             metrics.inc(if self.delivered {
                 Counter::Completed
             } else {
@@ -189,6 +200,12 @@ impl Source {
     }
 }
 
+#[derive(Default)]
+struct RefreshLifecycle {
+    closed: bool,
+    retired: Vec<Arc<refresh::Refresh>>,
+}
+
 pub struct Resolver {
     upstream: Arc<Source>,
     timeout: Duration,
@@ -198,7 +215,7 @@ pub struct Resolver {
     metrics: Arc<Metrics>,
     policy: Arc<PolicyHandle>,
     query_log: Arc<QueryLog>,
-    retired_refresh: Mutex<Vec<Arc<refresh::Refresh>>>,
+    refresh_lifecycle: Mutex<RefreshLifecycle>,
     shutdown_clean: AtomicBool,
     shutdown_forced: AtomicU8,
 }
@@ -243,7 +260,7 @@ impl Resolver {
             metrics: services.metrics.clone(),
             policy,
             query_log: services.query_log.clone(),
-            retired_refresh: Mutex::new(Vec::new()),
+            refresh_lifecycle: Mutex::default(),
             shutdown_clean: AtomicBool::new(false),
             shutdown_forced: AtomicU8::new(0),
         })
@@ -303,15 +320,23 @@ impl Resolver {
         peer: IpAddr,
         transport: &str,
     ) -> (Option<Reply>, Delivery<'_>) {
-        let mut guard = self.metrics.track(Timer::Request);
+        self.resolve_tracked(bytes, peer, transport, self.metrics.track(Timer::Request))
+            .await
+    }
+
+    pub(crate) async fn resolve_tracked(
+        &self,
+        bytes: &[u8],
+        peer: IpAddr,
+        transport: &str,
+        mut guard: Guard<'_>,
+    ) -> (Option<Reply>, Delivery<'_>) {
         let query = protocol::decode(bytes).ok();
         let mut log = self.query_log.pending(query.as_ref(), peer, transport);
         let mut untraced = Trace::default();
         let trace = log.as_mut().map_or(&mut untraced, |log| &mut log.trace);
         let request = protocol::request_from_decoded(bytes, query);
-        let reply = self
-            .resolve_inner(request, peer, trace, guard.started())
-            .await;
+        let reply = self.resolve_inner(request, peer, trace).await;
         if let Some(log) = &mut log {
             log.resolve(reply.as_ref().map(|r| &r.message));
         }
@@ -328,7 +353,7 @@ impl Resolver {
         (
             reply,
             Delivery {
-                metrics: Some(&self.metrics),
+                metrics: Some(Cow::Borrowed(&self.metrics)),
                 log: log.map(Box::new),
                 delivered: false,
             },
@@ -475,11 +500,23 @@ impl Resolver {
 
     pub fn replace_cache(&self, config: CacheConfig) {
         let next = Arc::new(Generation::new(config, &self.coalescing));
+        // Shutdown must observe both publication and retirement, or neither.
+        let mut lifecycle = self
+            .refresh_lifecycle
+            .lock()
+            .expect("refresh lifecycle poisoned");
+        if lifecycle.closed {
+            next.refresh.cancel();
+        }
         let current = self.generation.replace(next);
         current.refresh.cancel();
-        let mut retired = self.retired_refresh.lock().expect("retired refresh lock");
-        retired.retain(|refresh| refresh.snapshot().active > 0);
-        retired.push(current.refresh.clone());
+        lifecycle
+            .retired
+            .retain(|refresh| refresh.snapshot().active > 0);
+        if current.refresh.snapshot().active > 0 {
+            lifecycle.retired.push(current.refresh.clone());
+        }
+        drop(lifecycle);
     }
 
     pub fn refresh_snapshot(&self) -> RefreshSnapshot {
@@ -488,13 +525,23 @@ impl Resolver {
 
     pub async fn shutdown_refresh(&self) {
         self.upstream.shutdown();
-        let generation = self.generation().clone();
-        generation.refresh.shutdown().await;
-        let retired =
-            std::mem::take(&mut *self.retired_refresh.lock().expect("retired refresh lock"));
+        let (current, retired) = {
+            let mut lifecycle = self
+                .refresh_lifecycle
+                .lock()
+                .expect("refresh lifecycle poisoned");
+            lifecycle.closed = true;
+            (self.generation().refresh.clone(), lifecycle.retired.clone())
+        };
+        current.shutdown().await;
         for refresh in retired {
             refresh.shutdown().await;
         }
+        self.refresh_lifecycle
+            .lock()
+            .expect("refresh lifecycle poisoned")
+            .retired
+            .clear();
     }
 
     async fn resolve_inner(
@@ -502,7 +549,6 @@ impl Resolver {
         request: Request,
         peer: IpAddr,
         trace: &mut Trace,
-        now: Instant,
     ) -> Option<Reply> {
         let policy_generation = self.policy.snapshot();
         let policy = &policy_generation.policy;
@@ -552,7 +598,7 @@ impl Resolver {
                 padding,
             });
         }
-        let cached = cache.lookup_with_decision(&query, context.outgoing, now, false);
+        let cached = cache.lookup_with_decision(&query, context.outgoing, Instant::now(), false);
         self.metrics.record_cache_lookup(cached.decision);
         trace.cache_lookup = Some(cached.decision);
         let (stale_eligible, response_has_cname, response) = if let Some(mut hit) = cached.hit {
@@ -985,6 +1031,72 @@ mod tests {
             RecordType::A,
         ));
         query
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wire_timing_includes_policy_wait_but_freshness_starts_after_it() {
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for logged in [false, true] {
+            let mut config = Config::parse(include_str!("../parins.example.toml")).unwrap();
+            config.query_log.enabled = logged;
+            config.query_timeout_ms = 100;
+            config.upstreams.servers = vec![upstream.local_addr().unwrap().to_string()];
+            let resolver = Arc::new(Resolver::from_config(&config));
+            let q = query();
+            let mut answer = protocol::error_response(&q, ResponseCode::NoError);
+            answer.add_answer(Record::from_rdata(
+                q.queries[0].name().clone(),
+                60,
+                RData::A(A::new(192, 0, 2, 1)),
+            ));
+            let bytes = q.to_vec().unwrap();
+            let mut request = None;
+            resolver
+                .replace_policy_with(Policy::default(), || {
+                    let reader = resolver.clone();
+                    request = Some(tokio::spawn(async move {
+                        let peer = "127.0.0.1".parse().unwrap();
+                        let (_, delivery) = reader
+                            .resolve_wire_for_delivery(&bytes, peer, "tcp", false)
+                            .await;
+                        delivery.delivered();
+                    }));
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while resolver.metrics().snapshot().request_inflight != 1 {
+                        assert!(
+                            Instant::now() < deadline,
+                            "request missing during policy wait"
+                        );
+                        std::thread::yield_now();
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                    // In the logged case, place the expiry between request start and policy publication.
+                    let age = if logged {
+                        Duration::from_secs(60)
+                    } else {
+                        Duration::ZERO
+                    };
+                    let cache = resolver.cache();
+                    assert!(cache.insert_if_epoch(
+                        &q,
+                        &answer,
+                        crate::ecs::Scope::NoEcs,
+                        Instant::now() - age,
+                        cache.epoch()
+                    ));
+                    Ok(())
+                })
+                .unwrap();
+            request.unwrap().await.unwrap();
+            let stats = resolver.metrics().snapshot();
+            assert_eq!(stats.counters["requests"], 1);
+            assert_eq!(stats.counters["completed"], 1);
+            assert_eq!(stats.counters["cache_hits"], u64::from(!logged));
+            assert_eq!(stats.counters["cache_misses"], u64::from(logged));
+            assert_eq!(stats.request_inflight, 0);
+            assert_eq!(stats.request_latency.count, 1);
+            assert!(stats.request_latency.sum_micros >= 10_000);
+        }
     }
 
     #[tokio::test]

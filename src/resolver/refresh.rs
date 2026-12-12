@@ -391,6 +391,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_covers_the_refresh_being_retired_and_keeps_replacements_closed() {
+        use crate::{config::Config, resolver::Resolver};
+        let config = Config::parse(include_str!("../../parins.example.toml")).unwrap();
+        let resolver = Resolver::from_config(&config);
+        let old = resolver.generation().clone();
+        let q = query("handover.test.");
+        old.refresh.schedule(
+            &q,
+            0,
+            &config.cache.prefetch,
+            Purpose::Prefetch,
+            std::future::pending,
+        );
+        assert_eq!(old.refresh.snapshot().active, 1);
+
+        std::thread::scope(|scope| {
+            let state = old.refresh.state.lock().unwrap();
+            let replace = scope.spawn(|| resolver.replace_cache(config.cache.clone()));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Arc::ptr_eq(&old.cache, &resolver.cache()) {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            // The new cache is visible, but shutdown cannot sample a partial handover.
+            assert!(resolver.refresh_lifecycle.try_lock().is_err());
+            drop(state);
+            replace.join().unwrap();
+        });
+        resolver.shutdown_refresh().await;
+        assert_eq!(old.refresh.snapshot().active, 0);
+        resolver.replace_cache(config.cache.clone());
+        let current = resolver.generation().clone();
+        current.refresh.schedule(
+            &q,
+            0,
+            &config.cache.prefetch,
+            Purpose::Prefetch,
+            std::future::pending,
+        );
+        assert_eq!(current.refresh.snapshot().scheduled, 0);
+    }
+
+    #[tokio::test]
     async fn shutdown_waits_for_concurrent_schedule_work_factory_to_drain() {
         let refresh = Arc::new(Refresh::default());
         let config = PrefetchConfig::default();

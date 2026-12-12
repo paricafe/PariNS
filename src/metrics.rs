@@ -2,7 +2,10 @@
 
 use std::{
     collections::BTreeMap,
-    sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::Instant,
 };
 
@@ -145,7 +148,6 @@ struct MetricStripe {
     counters: [AtomicU64; NAMES.len()],
     upstream_attempts: [AtomicU64; crate::upstreams::diagnostics::Outcome::NAMES.len()],
     upstream_reasons: [AtomicU64; crate::upstreams::diagnostics::Reason::NAMES.len()],
-    inflight: [AtomicI64; 2],
     latency: [Histogram; 2],
 }
 
@@ -155,7 +157,6 @@ impl Default for MetricStripe {
             counters: std::array::from_fn(|_| AtomicU64::new(0)),
             upstream_attempts: Default::default(),
             upstream_reasons: Default::default(),
-            inflight: Default::default(),
             latency: Default::default(),
         }
     }
@@ -164,6 +165,7 @@ impl Default for MetricStripe {
 pub struct Metrics {
     pub quic: crate::quic::diagnostics::Counters,
     stripes: Box<[MetricStripe; STRIPES]>,
+    inflight: [AtomicU64; 2],
     diagnostics: [AtomicU64; DIAGNOSTICS.len()],
 }
 
@@ -172,6 +174,7 @@ impl Default for Metrics {
         Self {
             quic: Default::default(),
             stripes: Box::new(std::array::from_fn(|_| MetricStripe::default())),
+            inflight: Default::default(),
             diagnostics: Default::default(),
         }
     }
@@ -270,14 +273,11 @@ impl Metrics {
     }
 
     #[inline]
-    pub(crate) fn record_fast_wire_hit(&self, rcode_counter: Counter, started: Instant) {
+    pub(crate) fn record_fast_wire_hit(&self, rcode_counter: Counter) {
         let stripe = self.stripe();
-        stripe.counters[Counter::Requests as usize].fetch_add(1, Relaxed);
         stripe.counters[Counter::CacheLookupFresh as usize].fetch_add(1, Relaxed);
         stripe.counters[Counter::CacheHits as usize].fetch_add(1, Relaxed);
         stripe.counters[rcode_counter as usize].fetch_add(1, Relaxed);
-        let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        stripe.latency[Timer::Request as usize].observe(micros);
     }
 
     pub fn record(&self, diagnostic: Diagnostic) {
@@ -292,17 +292,18 @@ impl Metrics {
     }
 
     pub fn track(&self, timer: Timer) -> Guard<'_> {
+        let started = Instant::now();
         let stripe = self.stripe();
         stripe.counters[match timer {
             Timer::Request => Counter::Requests,
             Timer::Upstream => Counter::UpstreamOperations,
         } as usize]
             .fetch_add(1, Relaxed);
-        stripe.inflight[timer as usize].fetch_add(1, Relaxed);
+        self.inflight[timer as usize].fetch_add(1, Relaxed);
         Guard {
-            metrics: self,
+            metrics: GuardMetrics::Borrowed(self),
             timer,
-            started: Instant::now(),
+            started,
             end: End::Cancelled,
         }
     }
@@ -350,31 +351,28 @@ impl Metrics {
                 .chain(self.quic.counters())
                 .chain(self.upstream_counters())
                 .collect(),
-            request_inflight: self
-                .stripes
-                .iter()
-                .map(|s| s.inflight[Timer::Request as usize].load(Relaxed))
-                .sum::<i64>()
-                .max(0) as u64,
-            upstream_inflight: self
-                .stripes
-                .iter()
-                .map(|s| s.inflight[Timer::Upstream as usize].load(Relaxed))
-                .sum::<i64>()
-                .max(0) as u64,
+            request_inflight: self.inflight[Timer::Request as usize].load(Relaxed),
+            upstream_inflight: self.inflight[Timer::Upstream as usize].load(Relaxed),
             request_latency: self.latency_snapshot(Timer::Request),
             upstream_latency: self.latency_snapshot(Timer::Upstream),
         }
     }
 }
 
+enum GuardMetrics<'a> {
+    Borrowed(&'a Metrics),
+    Owned(Arc<Metrics>),
+    Transferred,
+}
+
 pub struct Guard<'a> {
-    metrics: &'a Metrics,
+    metrics: GuardMetrics<'a>,
     timer: Timer,
     started: Instant,
     end: End,
 }
 
+#[derive(Clone, Copy)]
 enum End {
     Cancelled,
     Completed,
@@ -382,9 +380,17 @@ enum End {
 }
 
 impl Guard<'_> {
-    #[inline]
-    pub(crate) fn started(&self) -> Instant {
-        self.started
+    pub(crate) fn into_owned(mut self, metrics: &Arc<Metrics>) -> Guard<'static> {
+        debug_assert!(
+            matches!(self.metrics, GuardMetrics::Borrowed(m) if std::ptr::eq(m, metrics.as_ref()))
+        );
+        self.metrics = GuardMetrics::Transferred;
+        Guard {
+            metrics: GuardMetrics::Owned(metrics.clone()),
+            timer: self.timer,
+            started: self.started,
+            end: self.end,
+        }
     }
 
     pub fn complete(&mut self) {
@@ -398,8 +404,13 @@ impl Guard<'_> {
 
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
+        let metrics = match &self.metrics {
+            GuardMetrics::Borrowed(metrics) => *metrics,
+            GuardMetrics::Owned(metrics) => metrics.as_ref(),
+            GuardMetrics::Transferred => return,
+        };
         let micros = self.started.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        let stripe = self.metrics.stripe();
+        let stripe = metrics.stripe();
         stripe.latency[self.timer as usize].observe(micros);
         if matches!(self.timer, Timer::Request) {
             match self.end {
@@ -412,7 +423,7 @@ impl Drop for Guard<'_> {
                 End::Deferred => {}
             }
         }
-        stripe.inflight[self.timer as usize].fetch_sub(1, Relaxed);
+        metrics.inflight[self.timer as usize].fetch_sub(1, Relaxed);
     }
 }
 
@@ -525,6 +536,25 @@ mod tests {
         assert_eq!(snapshot.counters["cache_hits"], 2);
         assert_eq!(snapshot.counters["cache_misses"], 0);
         assert_eq!(snapshot.counters["connections_rejected"], 1);
+    }
+
+    #[test]
+    fn transferring_a_request_and_dropping_on_another_thread_counts_once() {
+        let metrics = Arc::new(Metrics::default());
+        let request = metrics.track(Timer::Request).into_owned(&metrics);
+        let upstream = metrics.track(Timer::Upstream);
+        let active = metrics.snapshot();
+        assert_eq!((active.request_inflight, active.upstream_inflight), (1, 1));
+        assert_eq!(active.request_latency.count, 0);
+        std::thread::scope(|s| {
+            s.spawn(move || drop((request, upstream)));
+        });
+        let done = metrics.snapshot();
+        assert_eq!((done.request_inflight, done.upstream_inflight), (0, 0));
+        assert_eq!(done.request_latency.count, 1);
+        assert_eq!(done.upstream_latency.count, 1);
+        assert_eq!(done.counters["requests"], 1);
+        assert_eq!(done.counters["cancelled"], 1);
     }
 
     #[test]

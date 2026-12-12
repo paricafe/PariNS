@@ -80,6 +80,15 @@ impl Ingress {
         Some((source, permit))
     }
 
+    pub(crate) fn admit_query_permits_owned(
+        &self,
+        peer: IpAddr,
+    ) -> Option<(Permit, OwnedSemaphorePermit)> {
+        let source = self.admit_query(peer)?;
+        let permit = self.queries.clone().try_acquire_owned().ok()?;
+        Some((source, permit))
+    }
+
     pub async fn stopped(&self) {
         let mut stop = self.stop.clone();
         let _ = stop.wait_for(|stopping| *stopping).await;

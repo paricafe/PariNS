@@ -1,13 +1,18 @@
 //! Zero-decode synchronous wire cache lookup and encrypted/TCP wire resolution.
 
-use std::{net::IpAddr, time::Instant};
+use std::{borrow::Cow, net::IpAddr, time::Instant};
 
 use super::{Delivery, Resolver};
-use crate::{config::ResolutionMode, ecs::Context, metrics::Counter, protocol};
+use crate::{
+    config::ResolutionMode,
+    ecs::Context,
+    metrics::{Counter, Guard, Timer},
+    protocol,
+};
 
 pub(crate) enum SyncWireOutcome<'a> {
     Reply(Delivery<'a>),
-    Slow,
+    Slow(Guard<'a>),
 }
 
 impl Resolver {
@@ -20,17 +25,18 @@ impl Resolver {
         is_udp: bool,
         out: &mut Vec<u8>,
     ) -> SyncWireOutcome<'_> {
+        let mut guard = self.metrics.track(Timer::Request);
         if self.query_log.begin().is_some() {
-            return SyncWireOutcome::Slow;
+            return SyncWireOutcome::Slow(guard);
         }
         let Some(fast) = protocol::parse_fast_query(bytes) else {
-            return SyncWireOutcome::Slow;
+            return SyncWireOutcome::Slow(guard);
         };
         if self.resolution_mode() == ResolutionMode::Recursive && !fast.rd {
-            return SyncWireOutcome::Slow;
+            return SyncWireOutcome::Slow(guard);
         }
         let Ok(context) = Context::classify_wire(None, true, peer, &self.ecs) else {
-            return SyncWireOutcome::Slow;
+            return SyncWireOutcome::Slow(guard);
         };
         let (blocked, policy_has_rules) = self.policy.with_policy(|policy| {
             (
@@ -39,9 +45,8 @@ impl Resolver {
             )
         });
         if blocked {
-            return SyncWireOutcome::Slow;
+            return SyncWireOutcome::Slow(guard);
         }
-        let started = Instant::now();
         let limit = if is_udp {
             fast.udp_limit
         } else {
@@ -60,7 +65,7 @@ impl Resolver {
                 fast.id,
                 fast.ad,
                 context.outgoing,
-                started,
+                Instant::now(),
                 encrypted,
                 fast.padding_requested,
                 limit,
@@ -70,7 +75,7 @@ impl Resolver {
             )
         };
         let Some(hit) = hit else {
-            return SyncWireOutcome::Slow;
+            return SyncWireOutcome::Slow(guard);
         };
         let rcode_counter = match hit.rcode {
             0 => Counter::ResponsesNoerror,
@@ -79,9 +84,10 @@ impl Resolver {
             5 => Counter::ResponsesRefused,
             _ => Counter::ResponsesOther,
         };
-        self.metrics.record_fast_wire_hit(rcode_counter, started);
+        self.metrics.record_fast_wire_hit(rcode_counter);
+        guard.defer();
         SyncWireOutcome::Reply(Delivery {
-            metrics: Some(&self.metrics),
+            metrics: Some(Cow::Borrowed(&self.metrics)),
             log: None,
             delivered: false,
         })
@@ -95,12 +101,11 @@ impl Resolver {
         encrypted: bool,
     ) -> (Option<Vec<u8>>, Delivery<'_>) {
         let mut out = Vec::new();
-        if let SyncWireOutcome::Reply(delivery) =
-            self.try_resolve_wire_sync(bytes, peer, encrypted, false, &mut out)
-        {
-            return (Some(out), delivery);
-        }
-        let (reply, delivery) = self.resolve_for_delivery(bytes, peer, transport).await;
+        let guard = match self.try_resolve_wire_sync(bytes, peer, encrypted, false, &mut out) {
+            SyncWireOutcome::Reply(delivery) => return (Some(out), delivery),
+            SyncWireOutcome::Slow(guard) => guard,
+        };
+        let (reply, delivery) = self.resolve_tracked(bytes, peer, transport, guard).await;
         let encoded = reply.and_then(|reply| {
             if encrypted {
                 reply.padding.encode_response(&reply.message, true).ok()

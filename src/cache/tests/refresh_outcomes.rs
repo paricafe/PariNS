@@ -10,6 +10,60 @@ fn refreshed(cache: &Cache, query: &Message, scope: Scope, now: Instant) {
 }
 
 #[test]
+fn wire_hits_in_the_prefetch_window_count_once_and_trigger_at_threshold() {
+    let mut config = CacheConfig::default();
+    config.prefetch.enabled = true;
+    config.prefetch.min_hits = 2;
+    config.prefetch.remaining_percent = 25;
+    let cache = Cache::new(config);
+    let now = Instant::now();
+    let q = query("threshold.test.");
+    let response = answer(&q, 1, 100);
+    let bytes = q.to_vec().unwrap();
+    let fast = protocol::parse_fast_query(&bytes).unwrap();
+    let wire_hit = |at| {
+        cache
+            .lookup_wire(
+                fast.qname_wire,
+                fast.qtype,
+                fast.qclass,
+                fast.edns,
+                fast.dnssec_ok,
+                fast.cd,
+                fast.rd,
+                fast.id,
+                fast.ad,
+                None,
+                at,
+                false,
+                fast.padding_requested,
+                fast.udp_limit,
+                false,
+                false,
+                &mut Vec::new(),
+            )
+            .is_some()
+    };
+    insert(&cache, &q, &response, Scope::NoEcs, now);
+    assert!(wire_hit(now + Duration::from_secs(74)));
+    insert(&cache, &q, &response, Scope::NoEcs, now);
+    let later = now + Duration::from_secs(75);
+    let request = || {
+        assert!(!wire_hit(later));
+        cache.lookup(&q, None, later, false).unwrap().refresh
+    };
+    std::thread::scope(|s| {
+        let first = s.spawn(request);
+        let second = s.spawn(request);
+        assert_ne!(first.join().unwrap(), second.join().unwrap());
+    });
+    assert_eq!(
+        cache.inspect(q.queries[0].name(), None, later)["variants"][0]["hits"],
+        2
+    );
+}
+
+#[test]
 fn the_first_fresh_lookup_settles_a_refresh_once_but_inspection_does_not() {
     let cache = Cache::new(CacheConfig::default());
     let query = query("fresh.test.");

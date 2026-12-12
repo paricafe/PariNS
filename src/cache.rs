@@ -3,7 +3,7 @@
 use std::{
     borrow::Borrow,
     cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap, HashMap, hash_map::RandomState},
+    collections::{BTreeMap, BinaryHeap, HashMap, binary_heap::PeekMut, hash_map::RandomState},
     hash::BuildHasher,
     sync::{
         Arc, RwLock, RwLockReadGuard, RwLockWriteGuard,
@@ -92,6 +92,16 @@ impl Entry {
     }
 
     #[inline]
+    fn in_prefetch_window(&self, age: Duration, remaining_percent: u8) -> bool {
+        let lifetime = self.lifetime();
+        self.prefetch
+            && !self.negative
+            && age < lifetime
+            && (lifetime - age).as_millis() * 100
+                <= lifetime.as_millis() * u128::from(remaining_percent)
+    }
+
+    #[inline]
     fn settle_refresh(&self) -> bool {
         self.refreshed.load(Ordering::Relaxed) && self.refreshed.swap(false, Ordering::AcqRel)
     }
@@ -146,33 +156,44 @@ impl Partition {
         self.entries.insert(id, entry);
     }
 
-    fn pop(&mut self, id: &u64) -> Option<Arc<Entry>> {
-        let entry = self.entries.remove(id)?;
-        if self.heap.len() > self.entries.len().saturating_mul(2).saturating_add(64) {
+    fn compact_heap(&mut self) {
+        if self.entries.is_empty() {
             self.heap.clear();
-            self.heap.extend(
-                self.entries
-                    .iter()
-                    .map(|(&id, entry)| Reverse((entry.accessed.load(Ordering::Relaxed), id))),
-            );
+        } else if self.heap.len() > self.entries.len().saturating_mul(2).saturating_add(64) {
+            self.rebuild_heap();
         }
-        Some(entry)
+    }
+
+    fn rebuild_heap(&mut self) {
+        let mut items = std::mem::take(&mut self.heap).into_vec();
+        items.clear();
+        items.extend(
+            self.entries
+                .iter()
+                .map(|(&id, entry)| Reverse((entry.accessed.load(Ordering::Relaxed), id))),
+        );
+        self.heap = BinaryHeap::from(items);
     }
 
     fn peek_lru(&mut self) -> Option<u64> {
-        while let Some(&Reverse((recorded, id))) = self.heap.peek() {
+        // Bound logarithmic repairs by the cost of one linear heap rebuild.
+        let len = self.heap.len();
+        let repairs = len / len.max(2).ilog2() as usize;
+        for _ in 0..repairs {
+            let mut oldest = self.heap.peek_mut()?;
+            let Reverse((recorded, id)) = *oldest;
             let Some(entry) = self.entries.get(&id) else {
-                self.heap.pop();
+                PeekMut::pop(oldest);
                 continue;
             };
             let actual = entry.accessed.load(Ordering::Relaxed);
             if actual == recorded {
                 return Some(id);
             }
-            self.heap.pop();
-            self.heap.push(Reverse((actual, id)));
+            *oldest = Reverse((actual, id));
         }
-        None
+        self.rebuild_heap();
+        self.heap.peek().map(|&Reverse((_, id))| id)
     }
 
     fn snapshot(&self) -> PartitionSnapshot {
@@ -433,21 +454,47 @@ impl Cache {
         }
     }
 
-    fn remove(&self, shard: &mut ShardState, part: usize, id: u64) {
-        if let Some(entry) = shard.partitions[part].pop(&id) {
-            if entry.settle_refresh() {
-                self.refresh_unused.fetch_add(1, Ordering::Relaxed);
+    fn remove_matching(
+        &self,
+        shard: &mut ShardState,
+        key: Option<&[u8]>,
+        mut matches: impl FnMut(&Entry) -> bool,
+    ) -> usize {
+        let mut removed = 0;
+        let mut retain_bucket = |bucket: &mut Bucket| {
+            bucket.retain(|entry| {
+                if !matches(entry) {
+                    return true;
+                }
+                shard.partitions[usize::from(entry.negative)]
+                    .entries
+                    .remove(&entry.id)
+                    .expect("bucket entry belongs to its partition");
+                if entry.settle_refresh() {
+                    self.refresh_unused.fetch_add(1, Ordering::Relaxed);
+                }
+                shard.learned -= usize::from(matches!(entry.scope, Scope::Learned { .. }));
+                shard.failures -= usize::from(entry.failure.is_some());
+                removed += 1;
+                false
+            });
+            !bucket.entries.is_empty()
+        };
+        if let Some(key) = key {
+            if let Some(bucket) = shard.buckets.get_mut(key)
+                && !retain_bucket(bucket)
+            {
+                shard.buckets.remove(key);
             }
-            shard.learned -= usize::from(matches!(entry.scope, Scope::Learned { .. }));
-            shard.failures -= usize::from(entry.failure.is_some());
-            let empty = shard
-                .buckets
-                .get_mut(&entry.key)
-                .is_some_and(|bucket| bucket.remove_by_id(id));
-            if empty {
-                shard.buckets.remove(&entry.key);
+        } else {
+            shard.buckets.retain(|_, bucket| retain_bucket(bucket));
+        }
+        if removed != 0 {
+            for partition in &mut shard.partitions {
+                partition.compact_heap();
             }
         }
+        removed
     }
 
     fn evict(
@@ -469,23 +516,29 @@ impl Cache {
         } else {
             EvictionState::Expired
         };
+        let key = entry.key.clone();
         partition.evictions.record(reason, state);
         shard_lock.counts.evictions.fetch_add(1, Ordering::Relaxed);
-        self.remove(shard, part, id);
+        self.remove_matching(shard, Some(key.borrow()), |entry| entry.id == id);
     }
 
-    fn prune(&self, shard: &mut ShardState, key: &[u8], now: Instant) {
-        let expired: Vec<_> = shard
-            .buckets
-            .get(key)
-            .into_iter()
-            .flat_map(|bucket| bucket.entries.iter())
-            .filter(|e| now.saturating_duration_since(e.inserted) >= e.retention())
-            .map(|e| (usize::from(e.negative), e.id))
-            .collect();
-        for (part, id) in expired {
-            self.remove(shard, part, id);
-        }
+    fn prune(
+        &self,
+        shard: &mut ShardState,
+        key: &[u8],
+        now: Instant,
+        mut replace: impl FnMut(&Entry) -> bool,
+    ) -> bool {
+        let mut superseded = false;
+        self.remove_matching(shard, Some(key), |entry| {
+            if now.saturating_duration_since(entry.inserted) >= entry.retention() {
+                return true;
+            }
+            let replaced = replace(entry);
+            superseded |= replaced;
+            replaced
+        });
+        superseded
     }
 
     #[inline]
@@ -655,17 +708,10 @@ impl Cache {
             return None;
         }
         let age = now.saturating_duration_since(entry.inserted);
-        let lifetime = entry.lifetime();
-        if age >= lifetime {
-            return None;
-        }
-        let hits = entry.hits.load(Ordering::Relaxed) + 1;
-        let refresh = !entry.negative
-            && entry.prefetch
-            && hits >= self.config.prefetch.min_hits
-            && lifetime.saturating_sub(age).as_millis() * 100
-                <= lifetime.as_millis() * u128::from(self.config.prefetch.remaining_percent);
-        if refresh {
+        // Only the regular path can schedule a refresh from the atomic hit increment.
+        if age >= entry.lifetime()
+            || entry.in_prefetch_window(age, self.config.prefetch.remaining_percent)
+        {
             return None;
         }
         let elapsed = age.as_secs().min(u64::from(u32::MAX)) as u32;
@@ -781,7 +827,7 @@ impl Cache {
                     drop(state);
                     if needs_prune {
                         let mut state = shard.write();
-                        self.prune(&mut state, key_slice, now);
+                        self.prune(&mut state, key_slice, now, |_| false);
                     }
                     if lookup == Lookup::Observe && !allow_stale {
                         shard.counts.misses.fetch_add(1, Ordering::Relaxed);
@@ -797,13 +843,8 @@ impl Cache {
         } else {
             entry.hits.load(Ordering::Relaxed)
         };
-        let refresh = !stale
-            && !entry.negative
-            && entry.prefetch
-            && hits >= self.config.prefetch.min_hits
-            && entry.lifetime().saturating_sub(age).as_millis() * 100
-                <= entry.lifetime().as_millis()
-                    * u128::from(self.config.prefetch.remaining_percent);
+        let refresh = hits >= self.config.prefetch.min_hits
+            && entry.in_prefetch_window(age, self.config.prefetch.remaining_percent);
         let elapsed = age.as_secs().min(u64::from(u32::MAX)) as u32;
         let (mut message, authentic) = match wire::build_fast_message(
             &entry.wire,
@@ -996,7 +1037,6 @@ impl Cache {
                 .fetch_add(u64::from(!restoring), Ordering::Relaxed);
             return StoreDecision::skipped(DecisionReason::EpochChanged);
         }
-        self.prune(&mut shard, key.borrow(), now);
         let mut revoked = false;
         let scope = if let Some(ipv4) = explicit_family {
             revoked = shard
@@ -1021,11 +1061,18 @@ impl Cache {
         } else {
             scope
         };
+        let superseded = self.prune(&mut shard, key.borrow(), now, |entry| {
+            if restoring || !scopes_overlap(entry.scope, scope) {
+                return false;
+            }
+            revoked |= explicit_family.is_some() && matches!(entry.scope, Scope::Learned { .. });
+            true
+        });
         if restoring {
-            let Ok((wire, _, _, negative)) = &prepared else {
+            let Ok((wire, meta, _, negative)) = &prepared else {
                 return StoreDecision::skipped(*prepared.as_ref().unwrap_err());
             };
-            let charge = charge(wire, &key);
+            let charge = charge(wire, &key, meta);
             let p = &shard.partitions[usize::from(*negative)];
             if p.len() >= p.max_entries
                 || p.charged.load(Ordering::Relaxed).saturating_add(charge) > p.max_bytes
@@ -1039,19 +1086,6 @@ impl Cache {
             {
                 return StoreDecision::skipped(DecisionReason::Capacity);
             }
-        }
-        let replaced: Vec<_> = shard
-            .buckets
-            .get(&key)
-            .into_iter()
-            .flat_map(|bucket| bucket.entries.iter())
-            .filter(|e| scopes_overlap(e.scope, scope))
-            .map(|e| (usize::from(e.negative), e.id, e.scope))
-            .collect();
-        let superseded = !replaced.is_empty();
-        for (p, id, old_scope) in replaced {
-            revoked |= explicit_family.is_some() && matches!(old_scope, Scope::Learned { .. });
-            self.remove(&mut shard, p, id);
         }
         if revoked {
             shard_lock
@@ -1155,27 +1189,18 @@ impl Cache {
             shard_lock.counts.rejections.fetch_add(1, Ordering::Relaxed);
             return StoreDecision::skipped(DecisionReason::EpochChanged);
         }
-        self.prune(&mut shard, key.borrow(), now);
-        let overlapping = || {
-            shard
-                .buckets
-                .get(&key)
-                .into_iter()
-                .flat_map(|bucket| bucket.entries.iter())
-                .filter(|e| scopes_overlap(e.scope, scope))
-        };
-        if overlapping().any(|e| {
-            e.failure.is_none() && now.saturating_duration_since(e.inserted) < e.lifetime()
-        }) {
+        let fresh_answer = shard.buckets.get(&key).is_some_and(|bucket| {
+            bucket.entries.iter().any(|entry| {
+                entry.failure.is_none()
+                    && now.saturating_duration_since(entry.inserted) < entry.lifetime()
+                    && scopes_overlap(entry.scope, scope)
+            })
+        });
+        let superseded = self.prune(&mut shard, key.borrow(), now, |entry| {
+            !fresh_answer && entry.failure.is_some() && scopes_overlap(entry.scope, scope)
+        });
+        if fresh_answer {
             return StoreDecision::skipped(DecisionReason::UncacheableResponse);
-        }
-        let replaced: Vec<_> = overlapping()
-            .filter(|e| e.failure.is_some())
-            .map(|e| e.id)
-            .collect();
-        let superseded = !replaced.is_empty();
-        for id in replaced {
-            self.remove(&mut shard, 1, id);
         }
         self.place(
             shard_lock,
@@ -1219,7 +1244,7 @@ impl Cache {
             refreshed,
             accessed,
         } = stored;
-        let charge = charge(&wire, &key);
+        let charge = charge(&wire, &key, &meta);
         let part = usize::from(negative);
         let partition = &shard.partitions[part];
         if charge > partition.max_bytes
@@ -1354,37 +1379,21 @@ impl Cache {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         let mut removed = 0;
         for (shard, keys) in &mut shards {
-            let mut matches = Vec::new();
-            let mut collect = |entries: &[Arc<Entry>]| {
-                matches.extend(
-                    entries
-                        .iter()
-                        .filter(|e| {
-                            scope.is_none_or(|s| e.scope == s || learned_serves(e.scope, s))
-                        })
-                        .map(|e| (usize::from(e.negative), e.id)),
-                );
+            let matches_scope = |entry: &Entry| {
+                scope.is_none_or(|s| entry.scope == s || learned_serves(entry.scope, s))
             };
             if keys.is_empty() {
-                for (key, bucket) in &shard.buckets {
-                    if target_name
+                removed += self.remove_matching(shard, None, |entry| {
+                    target_name
                         .as_ref()
-                        .is_none_or(|(buf, len)| key.matches_name_wire(&buf[..*len]))
-                        && kind.is_none_or(|k| key.kind() == k)
-                    {
-                        collect(&bucket.entries);
-                    }
-                }
+                        .is_none_or(|(buf, len)| entry.key.matches_name_wire(&buf[..*len]))
+                        && kind.is_none_or(|k| entry.key.kind() == k)
+                        && matches_scope(entry)
+                });
             } else {
-                for key in keys {
-                    if let Some(bucket) = shard.buckets.get(key) {
-                        collect(&bucket.entries);
-                    }
+                for key in keys.iter() {
+                    removed += self.remove_matching(shard, Some(key.borrow()), matches_scope);
                 }
-            }
-            removed += matches.len();
-            for (part, id) in matches {
-                self.remove(shard, part, id);
             }
             shard.sharing.invalidate(name.as_ref(), kind, scope);
         }
@@ -1535,8 +1544,8 @@ fn wire_matches_rule(qname_wire: &[u8], rule_wire: &[u8], suffix: bool) -> bool 
     false
 }
 
-fn charge(wire: &[u8], key: &Key) -> usize {
-    wire.len() + key.name_len() + size_of::<Entry>() + size_of::<Key>() + 192
+fn charge(wire: &[u8], key: &Key, meta: &wire::WireMeta) -> usize {
+    wire.len() + meta.heap_bytes() + key.name_len() + size_of::<Entry>() + size_of::<Key>() + 192
 }
 
 fn key_name(name: &Name) -> Name {

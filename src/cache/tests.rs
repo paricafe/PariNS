@@ -3,6 +3,7 @@ mod capacity;
 mod ecs_sharing;
 mod refresh_outcomes;
 mod reliability;
+mod removal;
 mod servfail;
 use hickory_proto::{
     op::{MessageType, OpCode, Query},
@@ -1066,9 +1067,11 @@ fn byte_limit_rejects_unplaceable_entries_without_evicting_hot_residents() {
     held_answer.answers = vec![held_answer.answers[0].clone(); 20];
     let mut candidate_answer = answer(&candidate, 1, 60);
     candidate_answer.answers = vec![candidate_answer.answers[0].clone(); 5];
-    let max_bytes = charge(&hot_answer.to_vec().unwrap(), &Key::of(&hot).unwrap())
-        + charge(&held_answer.to_vec().unwrap(), &Key::of(&held).unwrap());
     let now = Instant::now();
+    let measure = Cache::new(CacheConfig::default());
+    insert(&measure, &hot, &hot_answer, Scope::NoEcs, now);
+    insert(&measure, &held, &held_answer, Scope::NoEcs, now);
+    let max_bytes = measure.snapshot()["bytes"].as_u64().unwrap() as usize;
     for detached in [false, true] {
         let cache = Cache::new(CacheConfig {
             shards: 1,

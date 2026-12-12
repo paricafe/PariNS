@@ -9,6 +9,11 @@ use crate::ecs::Scope;
 
 const INDEX_THRESHOLD: usize = 4;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Default)]
 enum SlotList {
     #[default]
@@ -51,6 +56,8 @@ struct EcsIndex {
 
 impl EcsIndex {
     fn build(entries: &[Arc<Entry>]) -> Self {
+        #[cfg(test)]
+        INDEX_BUILDS.set(INDEX_BUILDS.get() + 1);
         let mut index = Self::default();
         for (slot, entry) in entries.iter().enumerate() {
             index.insert(slot as u16, entry.scope);
@@ -104,16 +111,13 @@ impl Bucket {
         }
     }
 
-    pub(super) fn remove_by_id(&mut self, id: u64) -> bool {
-        if let Some(pos) = self.entries.iter().position(|entry| entry.id == id) {
-            self.entries.swap_remove(pos);
-            if self.entries.len() > INDEX_THRESHOLD {
-                self.index = Some(Box::new(EcsIndex::build(&self.entries)));
-            } else {
-                self.index = None;
-            }
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&Entry) -> bool) {
+        let len = self.entries.len();
+        self.entries.retain(|entry| keep(entry));
+        if len != self.entries.len() && self.index.is_some() {
+            self.index = (self.entries.len() > INDEX_THRESHOLD)
+                .then(|| Box::new(EcsIndex::build(&self.entries)));
         }
-        self.entries.is_empty()
     }
 
     #[inline]

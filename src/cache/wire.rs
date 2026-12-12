@@ -55,6 +55,13 @@ pub(super) struct WireMeta {
 }
 
 impl WireMeta {
+    pub(super) fn heap_bytes(&self) -> usize {
+        match &self.ttl_offsets {
+            TtlOffsets::Inline { .. } => 0,
+            TtlOffsets::Heap(offsets) => std::mem::size_of_val(offsets.as_ref()),
+        }
+    }
+
     fn empty() -> Self {
         Self {
             qname_len: 0,

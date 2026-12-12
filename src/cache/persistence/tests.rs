@@ -445,6 +445,56 @@ fn restore_respects_current_policy_capacity_variants_and_zero_heat() {
 }
 
 #[test]
+fn heap_ttl_offsets_count_toward_admission_and_restore_budgets() {
+    let config = CacheConfig {
+        shards: 1,
+        negative_percent: 0,
+        ..Default::default()
+    };
+    let cache = Cache::new(config.clone());
+    let now = Instant::now();
+    let addrs = |q: &Message, count: u8| {
+        let mut response = answer(q, 60);
+        for address in 2..=count {
+            response.add_answer(DnsRecord::from_rdata(
+                q.queries[0].name().clone(),
+                60,
+                RData::A(A::new(192, 0, 2, address)),
+            ));
+        }
+        response
+    };
+    let older = query("older.test.");
+    let newer = query("newer.test.");
+    let heap = addrs(&older, 8);
+    let inline = addrs(&newer, 7);
+    let bytes = || cache.snapshot()["bytes"].as_u64().unwrap() as usize;
+    insert(&cache, &older, &heap, Scope::NoEcs, now);
+    let heap_charge = bytes();
+    insert(&cache, &newer, &inline, Scope::NoEcs, now);
+    let inline_charge = bytes() - heap_charge;
+    assert_eq!(
+        heap_charge - heap.to_vec().unwrap().len(),
+        inline_charge - inline.to_vec().unwrap().len() + size_of::<[u16; 8]>()
+    );
+    let limited = Cache::new(CacheConfig {
+        max_bytes: heap_charge - 1,
+        ..config.clone()
+    });
+    assert!(!limited.insert_if_epoch(&older, &heap, Scope::NoEcs, now, limited.epoch()));
+
+    let restored = Cache::new(CacheConfig {
+        max_bytes: heap_charge + inline_charge - 1,
+        ..config
+    });
+    let report = restore(&restored, encode(&cache, now), 0, now).unwrap();
+    assert_eq!((report.restored, report.skipped), (1, 1));
+    assert_eq!(restored.snapshot()["evictions"], 0);
+    assert_eq!(restored.snapshot()["bytes"], inline_charge);
+    assert!(restored.peek(&newer, None, now, false).is_some());
+}
+
+#[test]
 fn byte_budget_cancel_and_write_failure_are_explicit() {
     let cache = Cache::new(CacheConfig::default());
     let now = Instant::now();

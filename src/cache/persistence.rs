@@ -406,18 +406,7 @@ impl Cache {
     fn unload(&self, floor: u64) {
         for shard_lock in &self.shards {
             let mut shard = shard_lock.write();
-            let loaded: Vec<_> = shard
-                .partitions
-                .iter()
-                .enumerate()
-                .flat_map(|(part, p)| {
-                    p.iter()
-                        .filter_map(move |(&id, _)| (id > floor).then_some((part, id)))
-                })
-                .collect();
-            for (part, id) in loaded {
-                self.remove(&mut shard, part, id);
-            }
+            self.remove_matching(&mut shard, None, |entry| entry.id > floor);
         }
     }
 }

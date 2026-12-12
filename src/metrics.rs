@@ -2,11 +2,13 @@
 
 use std::{
     collections::BTreeMap,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed},
     time::Instant,
 };
 
 use serde::{Deserialize, Serialize};
+
+use crate::striped::STRIPES;
 
 const BOUNDS: [u64; 8] = [
     1_000, 5_000, 10_000, 50_000, 100_000, 500_000, 1_000_000, 5_000_000,
@@ -113,12 +115,14 @@ struct Histogram {
 }
 
 impl Histogram {
+    #[inline]
     fn observe(&self, micros: u64) {
         let index = BOUNDS.partition_point(|bound| *bound < micros);
         self.sum_micros.fetch_add(micros, Relaxed);
         self.buckets[index].fetch_add(1, Relaxed);
     }
 
+    #[cfg(test)]
     fn snapshot(&self) -> HistogramSnapshot {
         let mut count = 0;
         let buckets = std::array::from_fn(|index| {
@@ -136,57 +140,87 @@ impl Histogram {
     }
 }
 
-pub struct Metrics {
-    pub quic: crate::quic::diagnostics::Counters,
+#[repr(align(128))]
+struct MetricStripe {
+    counters: [AtomicU64; NAMES.len()],
     upstream_attempts: [AtomicU64; crate::upstreams::diagnostics::Outcome::NAMES.len()],
     upstream_reasons: [AtomicU64; crate::upstreams::diagnostics::Reason::NAMES.len()],
-    counters: [AtomicU64; NAMES.len()],
-    diagnostics: [AtomicU64; DIAGNOSTICS.len()],
-    inflight: [AtomicU64; 2],
+    inflight: [AtomicI64; 2],
     latency: [Histogram; 2],
 }
 
-impl Default for Metrics {
+impl Default for MetricStripe {
     fn default() -> Self {
         Self {
-            quic: Default::default(),
+            counters: std::array::from_fn(|_| AtomicU64::new(0)),
             upstream_attempts: Default::default(),
             upstream_reasons: Default::default(),
-            counters: std::array::from_fn(|_| AtomicU64::new(0)),
-            diagnostics: Default::default(),
             inflight: Default::default(),
             latency: Default::default(),
         }
     }
 }
 
-impl Metrics {
-    pub fn record_upstream_attempt(&self, attempt: &crate::upstreams::diagnostics::AttemptRecord) {
-        self.upstream_attempts[attempt.outcome as usize].fetch_add(1, Relaxed);
-        if let Some(reason) = attempt.reason {
-            self.upstream_reasons[reason as usize].fetch_add(1, Relaxed);
+pub struct Metrics {
+    pub quic: crate::quic::diagnostics::Counters,
+    stripes: Box<[MetricStripe; STRIPES]>,
+    diagnostics: [AtomicU64; DIAGNOSTICS.len()],
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self {
+            quic: Default::default(),
+            stripes: Box::new(std::array::from_fn(|_| MetricStripe::default())),
+            diagnostics: Default::default(),
         }
     }
+}
+
+impl Metrics {
+    #[inline]
+    fn stripe(&self) -> &MetricStripe {
+        &self.stripes[crate::striped::thread_slot()]
+    }
+
+    pub fn record_upstream_attempt(&self, attempt: &crate::upstreams::diagnostics::AttemptRecord) {
+        let stripe = self.stripe();
+        stripe.upstream_attempts[attempt.outcome as usize].fetch_add(1, Relaxed);
+        if let Some(reason) = attempt.reason {
+            stripe.upstream_reasons[reason as usize].fetch_add(1, Relaxed);
+        }
+    }
+
     fn upstream_counters(&self) -> impl Iterator<Item = (String, u64)> + '_ {
         use crate::upstreams::diagnostics::{Outcome, Reason};
         Outcome::NAMES
             .iter()
             .copied()
-            .zip(&self.upstream_attempts)
-            .map(|(name, value)| (format!("upstream_attempt_{name}"), value.load(Relaxed)))
+            .enumerate()
+            .map(|(idx, name)| {
+                let total: u64 = self
+                    .stripes
+                    .iter()
+                    .map(|s| s.upstream_attempts[idx].load(Relaxed))
+                    .sum();
+                (format!("upstream_attempt_{name}"), total)
+            })
             .chain(
                 Reason::NAMES
                     .iter()
                     .copied()
-                    .zip(&self.upstream_reasons)
-                    .map(|(name, value)| {
-                        (
-                            format!("upstream_attempt_reason_{name}"),
-                            value.load(Relaxed),
-                        )
+                    .enumerate()
+                    .map(|(idx, name)| {
+                        let total: u64 = self
+                            .stripes
+                            .iter()
+                            .map(|s| s.upstream_reasons[idx].load(Relaxed))
+                            .sum();
+                        (format!("upstream_attempt_reason_{name}"), total)
                     }),
             )
     }
+
     pub fn record_cache_lookup(&self, decision: crate::cache::LookupDecision) {
         use crate::cache::LookupOutcome;
         self.inc(match decision.outcome {
@@ -200,6 +234,7 @@ impl Metrics {
             self.record_cache_reason(reason);
         }
     }
+
     pub fn record_cache_store(&self, decision: crate::cache::StoreDecision) {
         use crate::cache::StoreOutcome;
         self.inc(match decision.outcome {
@@ -212,6 +247,7 @@ impl Metrics {
             self.record_cache_reason(reason);
         }
     }
+
     fn record_cache_reason(&self, reason: crate::cache::DecisionReason) {
         use crate::cache::DecisionReason;
         self.inc(match reason {
@@ -227,8 +263,21 @@ impl Metrics {
             DecisionReason::EpochChanged => Counter::CacheReasonEpochChanged,
         });
     }
+
+    #[inline]
     pub fn inc(&self, counter: Counter) {
-        self.counters[counter as usize].fetch_add(1, Relaxed);
+        self.stripe().counters[counter as usize].fetch_add(1, Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_fast_wire_hit(&self, rcode_counter: Counter, started: Instant) {
+        let stripe = self.stripe();
+        stripe.counters[Counter::Requests as usize].fetch_add(1, Relaxed);
+        stripe.counters[Counter::CacheLookupFresh as usize].fetch_add(1, Relaxed);
+        stripe.counters[Counter::CacheHits as usize].fetch_add(1, Relaxed);
+        stripe.counters[rcode_counter as usize].fetch_add(1, Relaxed);
+        let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        stripe.latency[Timer::Request as usize].observe(micros);
     }
 
     pub fn record(&self, diagnostic: Diagnostic) {
@@ -243,11 +292,13 @@ impl Metrics {
     }
 
     pub fn track(&self, timer: Timer) -> Guard<'_> {
-        self.inc(match timer {
+        let stripe = self.stripe();
+        stripe.counters[match timer {
             Timer::Request => Counter::Requests,
             Timer::Upstream => Counter::UpstreamOperations,
-        });
-        self.inflight[timer as usize].fetch_add(1, Relaxed);
+        } as usize]
+            .fetch_add(1, Relaxed);
+        stripe.inflight[timer as usize].fetch_add(1, Relaxed);
         Guard {
             metrics: self,
             timer,
@@ -256,20 +307,63 @@ impl Metrics {
         }
     }
 
+    fn latency_snapshot(&self, timer: Timer) -> HistogramSnapshot {
+        let mut count = 0;
+        let buckets = std::array::from_fn(|index| {
+            let bucket_count: u64 = self
+                .stripes
+                .iter()
+                .map(|s| s.latency[timer as usize].buckets[index].load(Relaxed))
+                .sum();
+            count += bucket_count;
+            Bucket {
+                upper_bound_micros: BOUNDS.get(index).copied(),
+                count,
+            }
+        });
+        let sum_micros = self
+            .stripes
+            .iter()
+            .map(|s| s.latency[timer as usize].sum_micros.load(Relaxed))
+            .sum();
+        HistogramSnapshot {
+            buckets,
+            count,
+            sum_micros,
+        }
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             counters: NAMES
                 .iter()
                 .copied()
-                .map(str::to_owned)
-                .zip(self.counters.iter().map(|v| v.load(Relaxed)))
+                .enumerate()
+                .map(|(idx, name)| {
+                    let total: u64 = self
+                        .stripes
+                        .iter()
+                        .map(|s| s.counters[idx].load(Relaxed))
+                        .sum();
+                    (name.to_owned(), total)
+                })
                 .chain(self.quic.counters())
                 .chain(self.upstream_counters())
                 .collect(),
-            request_inflight: self.inflight[Timer::Request as usize].load(Relaxed),
-            upstream_inflight: self.inflight[Timer::Upstream as usize].load(Relaxed),
-            request_latency: self.latency[Timer::Request as usize].snapshot(),
-            upstream_latency: self.latency[Timer::Upstream as usize].snapshot(),
+            request_inflight: self
+                .stripes
+                .iter()
+                .map(|s| s.inflight[Timer::Request as usize].load(Relaxed))
+                .sum::<i64>()
+                .max(0) as u64,
+            upstream_inflight: self
+                .stripes
+                .iter()
+                .map(|s| s.inflight[Timer::Upstream as usize].load(Relaxed))
+                .sum::<i64>()
+                .max(0) as u64,
+            request_latency: self.latency_snapshot(Timer::Request),
+            upstream_latency: self.latency_snapshot(Timer::Upstream),
         }
     }
 }
@@ -288,6 +382,11 @@ enum End {
 }
 
 impl Guard<'_> {
+    #[inline]
+    pub(crate) fn started(&self) -> Instant {
+        self.started
+    }
+
     pub fn complete(&mut self) {
         self.end = End::Completed;
     }
@@ -300,15 +399,20 @@ impl Guard<'_> {
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
         let micros = self.started.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        self.metrics.latency[self.timer as usize].observe(micros);
+        let stripe = self.metrics.stripe();
+        stripe.latency[self.timer as usize].observe(micros);
         if matches!(self.timer, Timer::Request) {
             match self.end {
-                End::Cancelled => self.metrics.inc(Counter::Cancelled),
-                End::Completed => self.metrics.inc(Counter::Completed),
+                End::Cancelled => {
+                    stripe.counters[Counter::Cancelled as usize].fetch_add(1, Relaxed);
+                }
+                End::Completed => {
+                    stripe.counters[Counter::Completed as usize].fetch_add(1, Relaxed);
+                }
                 End::Deferred => {}
             }
         }
-        self.metrics.inflight[self.timer as usize].fetch_sub(1, Relaxed);
+        stripe.inflight[self.timer as usize].fetch_sub(1, Relaxed);
     }
 }
 

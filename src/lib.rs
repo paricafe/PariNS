@@ -26,6 +26,7 @@ pub mod runtime_lifecycle;
 pub mod runtime_services;
 pub mod server;
 pub mod storage;
+pub(crate) mod striped;
 pub mod tls;
 mod transport;
 pub mod update;

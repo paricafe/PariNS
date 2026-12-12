@@ -1,45 +1,55 @@
 //! One active aggregate and at most one request-held retired generation.
 use crate::policy::Policy;
+use crate::striped::StripedArc;
 use anyhow::{Result, ensure};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 pub struct Generation {
     pub number: u64,
     pub policy: Policy,
 }
 
-struct State {
-    current: Arc<Generation>,
-    retired: Weak<Generation>,
+pub struct PolicyHandle {
+    current: StripedArc<Generation>,
+    retired: Mutex<Weak<Generation>>,
 }
-
-pub struct PolicyHandle(RwLock<State>);
 
 impl PolicyHandle {
     pub fn new(policy: Policy) -> Arc<Self> {
-        Arc::new(Self(RwLock::new(State {
-            current: Arc::new(Generation { number: 1, policy }),
-            retired: Weak::new(),
-        })))
+        Arc::new(Self {
+            current: StripedArc::new(Arc::new(Generation { number: 1, policy })),
+            retired: Mutex::new(Weak::new()),
+        })
     }
 
+    #[inline]
     pub fn snapshot(&self) -> Arc<Generation> {
-        self.0.read().expect("filter generation").current.clone()
+        self.current.snapshot()
+    }
+
+    #[inline]
+    pub(crate) fn with_policy<R>(&self, f: impl FnOnce(&Policy) -> R) -> R {
+        f(&self.current.read().policy)
     }
 
     pub(crate) fn ensure_available(&self) -> Result<()> {
-        let state = self.0.read().expect("filter generation");
+        let _current = self.current.read();
+        let retired = self.retired.lock().expect("filter generation retired");
         ensure!(
-            state.retired.strong_count() == 0,
+            retired.strong_count() == 0,
             "subscription_busy: old requests still use a retired generation"
         );
         Ok(())
     }
 
     pub(crate) fn retained_bytes_with_locals(&self, locals: &[&Policy]) -> usize {
-        let state = self.0.read().expect("filter generation");
-        let retired = state.retired.upgrade();
-        let mut policies = vec![&state.current.policy];
+        let current = self.current.read();
+        let retired = self
+            .retired
+            .lock()
+            .expect("filter generation retired")
+            .upgrade();
+        let mut policies = vec![&current.policy];
         for policy in retired
             .as_ref()
             .map(|generation| &generation.policy)
@@ -72,15 +82,17 @@ impl PolicyHandle {
         policy: Policy,
         before_publish: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        let mut state = self.0.write().expect("filter generation");
-        ensure!(
-            state.retired.strong_count() == 0,
-            "subscription_busy: old requests still use a retired generation"
-        );
-        before_publish()?;
-        let number = state.current.number.saturating_add(1);
-        state.retired = Arc::downgrade(&state.current);
-        state.current = Arc::new(Generation { number, policy });
+        self.current.update_with(|current| {
+            let mut retired = self.retired.lock().expect("filter generation retired");
+            ensure!(
+                retired.strong_count() == 0,
+                "subscription_busy: old requests still use a retired generation"
+            );
+            before_publish()?;
+            let number = current.number.saturating_add(1);
+            *retired = Arc::downgrade(current);
+            Ok(Arc::new(Generation { number, policy }))
+        })?;
         Ok(())
     }
 }

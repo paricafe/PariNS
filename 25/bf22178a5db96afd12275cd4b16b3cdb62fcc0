@@ -1,0 +1,130 @@
+web/src/style.css
+  21c28a6cad523e80 4,6-18,20-23,30,32-42,44-45,47,53,63,75,97,100-103,110,137-140,143-145,147,150,155,159-160,170-172,178,180-183,185-196,198,200-202,204-212,215-216,218,223-228,242-248,251,266-292,294-296,307-308,313-345,352-356,359,362,364-381,384,386-389,391-405,407,519,523,538,575-577,580,582,594-595,598-616,633-635,645-647,650,652,654,661-662,667-670,672,675-676,679,684,688,690-691,703-704
+web/src/SaveBar.test.tsx
+  21c28a6cad523e80 23,28,50-97
+web/src/pages/config/SettingsPage.tsx
+  21c28a6cad523e80 1-2,19,34,38,40-42,49,58,68,123,129-141,143,196-197,438
+web/src/config/context.tsx
+  21c28a6cad523e80 41-45,71,88,130,137,214,219,224,229,235,249,258,300,310-316,319-324,326-345,582-583
+web/src/features/subscriptions/SourceCard.tsx
+  21c28a6cad523e80 72-73
+web/src/config/fieldErrors.tsx
+  21c28a6cad523e80 15
+web/src/App.tsx
+  21c28a6cad523e80 3,6,11,74-90,106,110-111,114-116,122-123,148-149,213,216-217,219-224
+web/src/i18n/shell.ts
+  21c28a6cad523e80 3-11
+web/src/config/context.test.tsx
+  21c28a6cad523e80 31-42,186-187,482,494
+web/src/pages/config/ReviewChanges.tsx
+  21c28a6cad523e80 1-149
+web/src/components/beui/style.css
+  21c28a6cad523e80 26,30,36,44,46,58,60,66,75,78-86,92-95,105-106,159,199
+web/src/AuthPages.tsx
+  21c28a6cad523e80 52,62,179
+web/src/components/Odometer.tsx
+  21c28a6cad523e80 8
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.2.8-ntes.10",
+  "base_commit_sha": "25bf22178a5db96afd12275cd4b16b3cdb62fcc0",
+  "prompts": {
+    "21c28a6cad523e80": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26909-c4e8-7540-95b2-2db2346eb1b7",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Natsuki-Kaede",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 2088,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "web/src/config/context.test.tsx": {
+          "accepted_lines": 30
+        },
+        "web/src/pages/observability/LogDetail.tsx": {
+          "accepted_lines": 64
+        },
+        "web/src/pages/observability/DetailPopover.tsx": {
+          "accepted_lines": 19
+        },
+        "web/src/i18n/shell.ts": {
+          "accepted_lines": 18
+        },
+        "web/src/pages/config/SettingsPage.tsx": {
+          "accepted_lines": 32
+        },
+        "web/src/components/Odometer.tsx": {
+          "accepted_lines": 1
+        },
+        "web/src/components/beui/style.css": {
+          "accepted_lines": 34
+        },
+        "web/src/pages/observability/CacheMeters.tsx": {
+          "accepted_lines": 22
+        },
+        "web/src/pages/observability/TrendChart.tsx": {
+          "accepted_lines": 180
+        },
+        "web/src/pages/observability/LogsPage.tsx": {
+          "accepted_lines": 186
+        },
+        "web/src/pages/observability/logs.css": {
+          "accepted_lines": 188
+        },
+        "web/src/i18n/views.ts": {
+          "accepted_lines": 59
+        },
+        "web/src/pages/observability/__tests__/live.test.tsx": {
+          "accepted_lines": 68
+        },
+        "web/src/pages/observability/observability.css": {
+          "accepted_lines": 11
+        },
+        "web/src/config/fieldErrors.tsx": {
+          "accepted_lines": 2
+        },
+        "web/src/AuthPages.tsx": {
+          "accepted_lines": 3
+        },
+        "web/src/pages/config/ReviewChanges.tsx": {
+          "accepted_lines": 149
+        },
+        "web/src/App.tsx": {
+          "accepted_lines": 62
+        },
+        "web/src/pages/observability/trend.css": {
+          "accepted_lines": 14
+        },
+        "web/src/pages/observability/__tests__/trend.test.tsx": {
+          "accepted_lines": 68
+        },
+        "web/src/style.css": {
+          "accepted_lines": 497
+        },
+        "web/src/pages/observability/OverviewPage.tsx": {
+          "accepted_lines": 107
+        },
+        "web/src/config/context.tsx": {
+          "accepted_lines": 84
+        },
+        "web/src/pages/observability/__tests__/observability.test.tsx": {
+          "accepted_lines": 84
+        },
+        "web/src/features/subscriptions/SourceCard.tsx": {
+          "accepted_lines": 2
+        },
+        "web/src/SaveBar.test.tsx": {
+          "accepted_lines": 98
+        },
+        "web/src/i18n/console.ts": {
+          "accepted_lines": 6
+        }
+      }
+    }
+  }
+}

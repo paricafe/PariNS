@@ -18,7 +18,7 @@ Preconditions:
 
 - `PARINS_BIN` is built and executable.
 
-- **Check version.** Run `"$PARINS_BIN" --version`. Expect exit `0` and output matching `parins 0.2.5`.
+- **Check version.** Run `"$PARINS_BIN" --version`. Expect exit `0` and output matching `parins <version>` with the package version from `Cargo.toml`.
 - **Check build info JSON.** Run `"$PARINS_BIN" --build-info=json >"$EVIDENCE_DIR/build-info.json"`. Expect exit `0` and JSON containing `version`, `target`, `source_commit`, and `official_release`.
 - **Check example config.** Run `"$PARINS_BIN" --config parins.example.toml --check >"$EVIDENCE_DIR/config-check.txt"`. Expect exit `0` and stdout `configuration valid`.
 - **Reject invalid flag combination.** Run `"$PARINS_BIN" --manage --config parins.example.toml`. Expect non-zero exit mentioning `--manage cannot be combined with --config`.

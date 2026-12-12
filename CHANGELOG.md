@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+## v0.2.6 — 2026-12-12
+
+### Changed
+
+- Serve eligible DNS cache hits directly from stored wire responses, batch UDP
+  reads and reuse upstream buffers. Index client subnet variants and rebuild
+  each affected index once during bulk removal.
+- Link DNS metrics to query log inspection in the console and clarify settings,
+  configuration previews and filter controls.
+- Include separately allocated TTL offsets in the cache byte budget during
+  insertion and restore. A fixed budget can hold fewer large answers.
+
+### Fixed
+
+- Keep UDP admission permits through asynchronous dispatch, reclaim completed
+  tasks in batches and count replies cancelled before their first write.
+- Check cache freshness after waiting for policy changes, count concurrent hits
+  toward prefetch thresholds and bound repeated heap repairs during eviction.
+- Include policy waits in request latency and keep in-flight counts accurate
+  when requests move between worker threads.
+- Coordinate cache replacement and shutdown so retired refresh tasks drain
+  before shutdown returns.
+- Update `serde_json` to 1.0.157 and replace yanked versions of `serde` and
+  `pin-project-lite`.
+
 ## v0.2.5 — 2026-11-24
 
 ### Changed

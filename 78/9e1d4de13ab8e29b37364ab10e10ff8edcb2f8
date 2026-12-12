@@ -1,0 +1,132 @@
+web/package.json
+  21c28a6cad523e80 19
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.2.8-ntes.10",
+  "base_commit_sha": "789e1d4de13ab8e29b37364ab10e10ff8edcb2f8",
+  "prompts": {
+    "21c28a6cad523e80": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26909-c4e8-7540-95b2-2db2346eb1b7",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Natsuki-Kaede",
+      "messages": [],
+      "total_additions": 535,
+      "total_deletions": 235,
+      "accepted_lines": 1991,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "web/src/style.css": {
+          "additions": 68,
+          "deletions": 67,
+          "accepted_lines": 496
+        },
+        "web/src/App.tsx": {
+          "accepted_lines": 62
+        },
+        "web/src/components/beui/style.css": {
+          "accepted_lines": 34
+        },
+        "web/src/pages/observability/trend.css": {
+          "accepted_lines": 14
+        },
+        "web/src/features/subscriptions/SourceCard.tsx": {
+          "accepted_lines": 2
+        },
+        "web/src/pages/observability/DetailPopover.tsx": {
+          "additions": 13,
+          "deletions": 5,
+          "accepted_lines": 13
+        },
+        "web/src/i18n/console.ts": {
+          "additions": 2,
+          "deletions": 3,
+          "accepted_lines": 6
+        },
+        "web/src/pages/observability/CacheMeters.tsx": {
+          "accepted_lines": 22
+        },
+        "web/src/i18n/storage.ts": {
+          "deletions": 1
+        },
+        "web/src/pages/observability/__tests__/observability.test.tsx": {
+          "additions": 42,
+          "accepted_lines": 42
+        },
+        "web/src/pages/observability/TrendChart.tsx": {
+          "additions": 4,
+          "deletions": 2,
+          "accepted_lines": 178
+        },
+        "web/src/pages/observability/OverviewPage.tsx": {
+          "additions": 23,
+          "deletions": 23,
+          "accepted_lines": 107
+        },
+        "web/src/pages/observability/__tests__/trend.test.tsx": {
+          "accepted_lines": 68
+        },
+        "web/src/pages/observability/observability.css": {
+          "deletions": 32,
+          "accepted_lines": 11
+        },
+        "web/src/SaveBar.test.tsx": {
+          "accepted_lines": 98
+        },
+        "web/src/pages/observability/logs.css": {
+          "additions": 190,
+          "deletions": 2,
+          "accepted_lines": 188
+        },
+        "web/src/i18n/views.ts": {
+          "additions": 8,
+          "deletions": 6,
+          "accepted_lines": 58
+        },
+        "web/src/pages/observability/LogsPage.tsx": {
+          "additions": 149,
+          "deletions": 92,
+          "accepted_lines": 173
+        },
+        "web/package.json": {
+          "accepted_lines": 2
+        },
+        "web/src/pages/observability/__tests__/live.test.tsx": {
+          "additions": 36,
+          "deletions": 2,
+          "accepted_lines": 34
+        },
+        "web/src/config/context.tsx": {
+          "accepted_lines": 84
+        },
+        "web/src/pages/observability/LogDetail.tsx": {
+          "accepted_lines": 64
+        },
+        "web/src/pages/config/SettingsPage.tsx": {
+          "accepted_lines": 32
+        },
+        "web/src/i18n/shell.ts": {
+          "accepted_lines": 18
+        },
+        "web/src/config/context.test.tsx": {
+          "accepted_lines": 30
+        },
+        "web/src/config/fieldErrors.tsx": {
+          "accepted_lines": 2
+        },
+        "web/src/components/Odometer.tsx": {
+          "accepted_lines": 1
+        },
+        "web/src/AuthPages.tsx": {
+          "accepted_lines": 3
+        },
+        "web/src/pages/config/ReviewChanges.tsx": {
+          "accepted_lines": 149
+        }
+      }
+    }
+  }
+}

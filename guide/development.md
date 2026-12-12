@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Deployment](deployment.md) · [Configuration](configuration.md) · [Operations](operations.md) · [Development](development.md) · [Architecture](architecture.md)
 
-Run commands from the repository root using the toolchain pinned in [rust-toolchain.toml](../rust-toolchain.toml) and locked dependencies. Contributor rules and module ownership live in [AGENTS.md](../AGENTS.md), and module-level invariants live in each module's `//!` documentation. [ci.yml](../.github/workflows/ci.yml) defines the full CI gate.
+Run commands from the repository root using the toolchain pinned in [rust-toolchain.toml](../rust-toolchain.toml) and locked dependencies. Contributor rules live in [AGENTS.md](../AGENTS.md), architecture and state ownership live in [Architecture](architecture.md), and module-level invariants live in each module's `//!` documentation. [ci.yml](../.github/workflows/ci.yml) defines the full CI gate.
 
 See [Architecture](architecture.md) for request flow, state lifetimes, management observation, configuration transactions, and terminal shutdown boundaries.
 

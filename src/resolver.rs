@@ -3,7 +3,7 @@
 use std::{
     net::IpAddr,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
@@ -22,10 +22,13 @@ use crate::{
     policy::Policy,
     protocol::{self, Request},
     query_log::{QueryLog, Trace},
+    striped::StripedArc,
 };
 
 mod refresh;
+mod wire;
 pub use refresh::Snapshot as RefreshSnapshot;
+pub(crate) use wire::SyncWireOutcome;
 
 struct Generation {
     cache: Arc<Cache>,
@@ -57,7 +60,7 @@ impl Generation {
 
 pub(crate) struct Delivery<'a> {
     metrics: Option<&'a Metrics>,
-    log: Option<crate::query_log::Pending<'a>>,
+    log: Option<Box<crate::query_log::Pending<'a>>>,
     delivered: bool,
 }
 
@@ -67,6 +70,11 @@ impl Delivery<'_> {
         if let Some(log) = self.log.take() {
             log.deliver();
         }
+    }
+
+    pub(crate) fn defuse(mut self) {
+        self.metrics = None;
+        self.log = None;
     }
 }
 
@@ -185,7 +193,7 @@ pub struct Resolver {
     upstream: Arc<Source>,
     timeout: Duration,
     ecs: EcsConfig,
-    generation: RwLock<Arc<Generation>>,
+    generation: StripedArc<Generation>,
     coalescing: CoalescingConfig,
     metrics: Arc<Metrics>,
     policy: Arc<PolicyHandle>,
@@ -227,7 +235,7 @@ impl Resolver {
             upstream: Arc::new(Source::new(config)?),
             timeout: Duration::from_millis(config.query_timeout_ms),
             ecs: config.ecs.clone(),
-            generation: RwLock::new(Arc::new(Generation::new(
+            generation: StripedArc::new(Arc::new(Generation::new(
                 config.cache.clone(),
                 &config.coalescing,
             ))),
@@ -273,7 +281,7 @@ impl Resolver {
         }
         Delivery {
             metrics: None,
-            log,
+            log: log.map(Box::new),
             delivered: false,
         }
     }
@@ -301,7 +309,9 @@ impl Resolver {
         let mut untraced = Trace::default();
         let trace = log.as_mut().map_or(&mut untraced, |log| &mut log.trace);
         let request = protocol::request_from_decoded(bytes, query);
-        let reply = self.resolve_inner(request, peer, trace).await;
+        let reply = self
+            .resolve_inner(request, peer, trace, guard.started())
+            .await;
         if let Some(log) = &mut log {
             log.resolve(reply.as_ref().map(|r| &r.message));
         }
@@ -319,7 +329,7 @@ impl Resolver {
             reply,
             Delivery {
                 metrics: Some(&self.metrics),
-                log,
+                log: log.map(Box::new),
                 delivered: false,
             },
         )
@@ -363,7 +373,7 @@ impl Resolver {
         }
     }
     fn generation(&self) -> std::sync::RwLockReadGuard<'_, Arc<Generation>> {
-        self.generation.read().expect("cache generation poisoned")
+        self.generation.read()
     }
     pub fn refresh_metrics(&self) -> Vec<(&'static str, &'static str, u64, bool)> {
         let generation = self.generation().clone();
@@ -465,12 +475,11 @@ impl Resolver {
 
     pub fn replace_cache(&self, config: CacheConfig) {
         let next = Arc::new(Generation::new(config, &self.coalescing));
-        let mut current = self.generation.write().expect("cache generation poisoned");
+        let current = self.generation.replace(next);
         current.refresh.cancel();
         let mut retired = self.retired_refresh.lock().expect("retired refresh lock");
         retired.retain(|refresh| refresh.snapshot().active > 0);
         retired.push(current.refresh.clone());
-        *current = next;
     }
 
     pub fn refresh_snapshot(&self) -> RefreshSnapshot {
@@ -493,6 +502,7 @@ impl Resolver {
         request: Request,
         peer: IpAddr,
         trace: &mut Trace,
+        now: Instant,
     ) -> Option<Reply> {
         let policy_generation = self.policy.snapshot();
         let policy = &policy_generation.policy;
@@ -512,8 +522,8 @@ impl Resolver {
         };
         let udp_limit = protocol::udp_limit(&query);
         let padding = protocol::Padding::from_query(&query);
-        let (outbound, context) = match Context::prepare(&query, peer, &self.ecs) {
-            Ok(prepared) => prepared,
+        let context = match Context::classify(&query, peer, &self.ecs) {
+            Ok(context) => context,
             Err(code) => {
                 return Some(Reply {
                     message: protocol::error_response(&query, code),
@@ -542,10 +552,10 @@ impl Resolver {
                 padding,
             });
         }
-        let cached = cache.lookup_with_decision(&query, context.outgoing, Instant::now(), false);
+        let cached = cache.lookup_with_decision(&query, context.outgoing, now, false);
         self.metrics.record_cache_lookup(cached.decision);
         trace.cache_lookup = Some(cached.decision);
-        let (stale_eligible, response) = if let Some(mut hit) = cached.hit {
+        let (stale_eligible, response_has_cname, response) = if let Some(mut hit) = cached.hit {
             trace.cache_scope = Some(hit.scope.tag());
             trace.cache = Some(if hit.failure.is_some() {
                 "servfail"
@@ -554,6 +564,7 @@ impl Resolver {
             });
             self.metrics.inc(Counter::CacheHits);
             if hit.refresh {
+                let outbound = context.outbound_query(&query);
                 let work = Exchange {
                     upstream: self.upstream.clone(),
                     timeout: self.timeout,
@@ -592,10 +603,12 @@ impl Resolver {
             hit.message.metadata.authentic_data = hit.authentic;
             (
                 hit.failure == Some(Failure::StaleFallback),
+                hit.has_cname,
                 Ok((hit.message, hit.scope.reply_scope(context.outgoing))),
             )
         } else {
             self.metrics.inc(Counter::CacheMisses);
+            let outbound = context.outbound_query(&query);
             let wire_query = outbound.clone();
             let sent = Arc::new(AtomicBool::new(false));
             let exchange = Exchange {
@@ -661,9 +674,9 @@ impl Resolver {
             trace.upstream_trace = result.upstream_trace;
             trace.failure_stage = result.failure_stage;
             trace.failure_reason = result.failure_reason;
-            (result.stale_eligible, result.response)
+            (result.stale_eligible, true, result.response)
         };
-        let response = if stale_eligible
+        let (response_has_cname, response) = if stale_eligible
             && let crate::cache::LookupResult {
                 hit: Some(mut hit),
                 decision,
@@ -674,9 +687,12 @@ impl Resolver {
             trace.cache_scope = Some(hit.scope.tag());
             trace.cache = Some(if hit.stale { "stale" } else { "fresh" });
             hit.message.metadata.authentic_data = hit.authentic;
-            Ok((hit.message, hit.scope.reply_scope(context.outgoing)))
+            (
+                hit.has_cname,
+                Ok((hit.message, hit.scope.reply_scope(context.outgoing))),
+            )
         } else {
-            response
+            (response_has_cname, response)
         };
         let (mut message, scope) = response.unwrap_or_else(|()| {
             (
@@ -685,7 +701,7 @@ impl Resolver {
             )
         });
         let mut authentic = self.authentic(&query, message.metadata.authentic_data);
-        if let Some(block) = policy.apply_response(&query, &mut message) {
+        if response_has_cname && let Some(block) = policy.apply_response(&query, &mut message) {
             trace.cache = Some("blocked");
             trace.block = Some(block);
             self.metrics.inc(Counter::ResponseBlocked);
@@ -803,12 +819,9 @@ impl Exchange {
             };
         }
         let _timer = self.metrics.track(Timer::Upstream);
-        let metrics = self.metrics.clone();
-        let operation = crate::upstreams::diagnostics::Operation::new(
+        let operation = crate::upstreams::diagnostics::Operation::with_metrics(
             self.trace_enabled,
-            Some(Arc::new(move |attempt| {
-                metrics.record_upstream_attempt(attempt)
-            })),
+            self.metrics.clone(),
         )
         .reporting_sent(self.sent.clone());
         let mut retried = false;

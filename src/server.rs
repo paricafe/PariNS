@@ -810,14 +810,16 @@ async fn serve_plain(
     udp: Arc<udp::Socket>,
     mut ingress: crate::ingress::Ingress,
 ) -> Result<()> {
+    const MAX_UDP_BATCH: usize = 32;
     let resolver = ingress.resolver.clone();
     let metrics = resolver.metrics().clone();
     let mut tasks = JoinSet::new();
     let mut buffer = vec![0; protocol::MAX_MESSAGE];
+    let mut reply_buf = Vec::with_capacity(protocol::MAX_UDP_PAYLOAD as usize);
     let mut udp_retry_at = None;
     let mut accepting = accept::Acceptor::new(&tcp);
     let mut next_rejection_log = tokio::time::Instant::now();
-    let outcome: Result<()> = loop {
+    let outcome: Result<()> = 'outer: loop {
         if *ingress.stop.borrow() {
             break Ok(());
         }
@@ -842,51 +844,138 @@ async fn serve_plain(
                 udp.recv(&mut buffer).await
             } => {
                 udp_retry_at = None;
-                let received = match received {
-                    Ok(value) => value,
-                    Err(error) => match accept::recovery(&error) {
-                        accept::Recovery::Retry => continue,
-                        accept::Recovery::Pause => {
-                            accept::log_exhausted("DNS UDP receive", &error);
-                            udp_retry_at = Some(tokio::time::Instant::now() + accept::EXHAUSTED_PAUSE);
-                            continue;
+                let mut next_packet = Some(received);
+                for _ in 0..MAX_UDP_BATCH {
+                    let packet = match next_packet.take() {
+                        Some(packet) => packet,
+                        None => match udp.try_recv(&mut buffer) {
+                            Ok(udp::TryRecv::Packet(length, peer, source_address)) => {
+                                Ok(Some((length, peer, source_address)))
+                            }
+                            Ok(udp::TryRecv::Truncated) => Ok(None),
+                            Ok(udp::TryRecv::WouldBlock) => break,
+                            Err(error) => Err(error),
+                        },
+                    };
+                    let received = match packet {
+                        Ok(value) => value,
+                        Err(error) => match accept::recovery(&error) {
+                            accept::Recovery::Retry => break,
+                            accept::Recovery::Pause => {
+                                accept::log_exhausted("DNS UDP receive", &error);
+                                udp_retry_at =
+                                    Some(tokio::time::Instant::now() + accept::EXHAUSTED_PAUSE);
+                                break;
+                            }
+                            accept::Recovery::Fatal => break 'outer Err(error.into()),
+                        },
+                    };
+                    metrics.inc(Counter::UdpReceived);
+                    let Some((length, peer, source_address)) = received else {
+                        metrics.inc(Counter::UdpDropped);
+                        continue;
+                    };
+                    let Some((source, permit)) = ingress.admit_query_permits_borrowed(peer.ip())
+                    else {
+                        metrics.inc(Counter::UdpDropped);
+                        let now = tokio::time::Instant::now();
+                        if now >= next_rejection_log {
+                            next_rejection_log = now + Duration::from_millis(10);
+                            resolver.log_rejected(&buffer[..length], peer.ip(), "udp", None);
                         }
-                        accept::Recovery::Fatal => break Err(error.into()),
-                    },
-                };
-                metrics.inc(Counter::UdpReceived);
-                let Some((length, peer, source_address)) = received else {
-                    metrics.inc(Counter::UdpDropped);
-                    continue;
-                };
-                let Some((source, permit)) = ingress.admit_query_permits(peer.ip()) else {
-                    metrics.inc(Counter::UdpDropped);
-                    let now = tokio::time::Instant::now();
-                    if now >= next_rejection_log {
-                        next_rejection_log = now + Duration::from_millis(10);
-                        resolver.log_rejected(&buffer[..length], peer.ip(), "udp", None);
-                    }
-                    continue;
-                };
-                let bytes = buffer[..length].to_vec();
-                let socket = udp.clone();
-                let resolver = resolver.clone();
-                let io_timeout = ingress.io_timeout;
-                tasks.spawn(async move {
-                    let _permit = permit;
-                    let _source = source;
+                        continue;
+                    };
                     #[cfg(test)]
-                    if bytes == tests::PANIC_DATAGRAM {
-                        panic!("test query task panic");
-                    }
-                    let (reply, delivery) = resolver.resolve_for_delivery(&bytes, peer.ip(), "udp").await;
-                    if let Some(reply) = reply
-                        && let Ok(bytes) = protocol::encode_udp(&reply.message, reply.udp_limit)
-                        && matches!(timeout(io_timeout, socket.reply(&bytes, peer, source_address)).await, Ok(Ok(_)))
+                    let panic_datagram = &buffer[..length] == tests::PANIC_DATAGRAM;
+                    #[cfg(not(test))]
+                    let panic_datagram = false;
+                    if !panic_datagram
+                        && let crate::resolver::SyncWireOutcome::Reply(delivery) = resolver
+                            .try_resolve_wire_sync(&buffer[..length], peer.ip(), false, true, &mut reply_buf)
                     {
-                        delivery.delivered();
+                        match udp.try_reply(&reply_buf, peer, &source_address) {
+                            Ok(Some(_)) => delivery.delivered(),
+                            Ok(None) => {
+                                drop(permit);
+                                if let Ok(owned) = ingress.queries.clone().try_acquire_owned() {
+                                    delivery.defuse();
+                                    let reply_bytes = reply_buf.clone();
+                                    let socket = udp.clone();
+                                    let resolver = resolver.clone();
+                                    let io_timeout = ingress.io_timeout;
+                                    tasks.spawn(async move {
+                                        struct Pending<'a>(&'a Resolver, bool);
+                                        impl Drop for Pending<'_> {
+                                            fn drop(&mut self) {
+                                                self.0.metrics().inc(if self.1 {
+                                                    Counter::Completed
+                                                } else {
+                                                    Counter::Cancelled
+                                                });
+                                            }
+                                        }
+                                        let _permit = owned;
+                                        let _source = source;
+                                        let mut pending = Pending(&resolver, false);
+                                        if matches!(
+                                            timeout(
+                                                io_timeout,
+                                                socket.reply(&reply_bytes, peer, source_address),
+                                            )
+                                            .await,
+                                            Ok(Ok(_))
+                                        ) {
+                                            pending.1 = true;
+                                        }
+                                    });
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                        continue;
                     }
-                });
+                    drop(permit);
+                    let Ok(owned) = ingress.queries.clone().try_acquire_owned() else {
+                        drop(source);
+                        metrics.inc(Counter::UdpDropped);
+                        let now = tokio::time::Instant::now();
+                        if now >= next_rejection_log {
+                            next_rejection_log = now + Duration::from_millis(10);
+                            resolver.log_rejected(&buffer[..length], peer.ip(), "udp", None);
+                        }
+                        continue;
+                    };
+                    let bytes = buffer[..length].to_vec();
+                    let socket = udp.clone();
+                    let resolver = resolver.clone();
+                    let io_timeout = ingress.io_timeout;
+                    tasks.spawn(async move {
+                        let _permit = owned;
+                        let _source = source;
+                        #[cfg(test)]
+                        if bytes == tests::PANIC_DATAGRAM {
+                            panic!("test query task panic");
+                        }
+                        let (reply, delivery) =
+                            resolver.resolve_for_delivery(&bytes, peer.ip(), "udp").await;
+                        if let Some(reply) = reply
+                            && let Ok(bytes) = protocol::encode_udp(&reply.message, reply.udp_limit)
+                        {
+                            let sent = match socket.try_reply(&bytes, peer, &source_address) {
+                                Ok(Some(_)) => true,
+                                Ok(None) => matches!(
+                                    timeout(io_timeout, socket.reply(&bytes, peer, source_address))
+                                        .await,
+                                    Ok(Ok(_))
+                                ),
+                                Err(_) => false,
+                            };
+                            if sent {
+                                delivery.delivered();
+                            }
+                        }
+                    });
+                }
             }
         }
     };
@@ -922,23 +1011,24 @@ async fn serve_tcp(
         };
         let Ok(Ok(bytes)) = frame else { return };
         resolver.metrics().inc(Counter::TcpReceived);
-        let (response, delivery) = match ingress.admit_query_permits(peer) {
+        let (response_bytes, delivery) = match ingress.admit_query_permits_borrowed(peer) {
             Some((_source, _permit)) => {
-                let (reply, delivery) = resolver.resolve_for_delivery(&bytes, peer, "tcp").await;
-                (reply.map(|reply| reply.message), Some(delivery))
+                let (bytes, delivery) = resolver
+                    .resolve_wire_for_delivery(&bytes, peer, "tcp", false)
+                    .await;
+                (bytes, Some(delivery))
             }
             None => {
                 resolver.metrics().inc(Counter::TcpRejected);
                 let reply = crate::ingress::rejected_response(&bytes).map(|(reply, _)| reply);
                 let delivery = resolver.rejected_for_delivery(&bytes, peer, "tcp", reply.as_ref());
-                (reply, Some(delivery))
+                let encoded = reply.and_then(|reply| {
+                    protocol::encode_hop(&reply, false, false, 468, protocol::MAX_MESSAGE).ok()
+                });
+                (encoded, Some(delivery))
             }
         };
-        let Some(response) = response else { return };
-        let Ok(bytes) = protocol::encode_hop(&response, false, false, 468, protocol::MAX_MESSAGE)
-        else {
-            return;
-        };
+        let Some(bytes) = response_bytes else { return };
         if !matches!(
             timeout(io_timeout, tcp::write_frame(&mut stream, &bytes)).await,
             Ok(Ok(()))

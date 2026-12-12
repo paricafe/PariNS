@@ -28,6 +28,16 @@ pub(crate) async fn read_frame_body(
 pub async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
     let length = u16::try_from(bytes.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "DNS frame exceeds 65535 bytes"))?;
-    stream.write_u16(length).await?;
-    stream.write_all(bytes).await
+    let total = 2 + bytes.len();
+    if total <= 2048 {
+        let mut frame = [0u8; 2048];
+        frame[0..2].copy_from_slice(&length.to_be_bytes());
+        frame[2..total].copy_from_slice(bytes);
+        stream.write_all(&frame[..total]).await
+    } else {
+        let mut frame = Vec::with_capacity(total);
+        frame.extend_from_slice(&length.to_be_bytes());
+        frame.extend_from_slice(bytes);
+        stream.write_all(&frame).await
+    }
 }

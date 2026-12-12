@@ -13,6 +13,12 @@ pub(crate) use packet_info::ReplySource;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) struct ReplySource;
 
+pub(crate) enum TryRecv {
+    Packet(usize, SocketAddr, ReplySource),
+    Truncated,
+    WouldBlock,
+}
+
 impl Socket {
     pub(crate) async fn bind(address: SocketAddr) -> io::Result<Self> {
         let socket = UdpSocket::bind(address).await?;
@@ -33,6 +39,26 @@ impl Socket {
         &self.0
     }
 
+    pub(crate) fn try_recv(&self, bytes: &mut [u8]) -> io::Result<TryRecv> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            match packet_info::recv_once(&self.0, bytes) {
+                Ok(Some((length, peer, source))) => Ok(TryRecv::Packet(length, peer, source)),
+                Ok(None) => Ok(TryRecv::Truncated),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(TryRecv::WouldBlock),
+                Err(error) => Err(error),
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            match self.0.try_recv_from(bytes) {
+                Ok((length, peer)) => Ok(TryRecv::Packet(length, peer, ReplySource)),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(TryRecv::WouldBlock),
+                Err(error) => Err(error),
+            }
+        }
+    }
+
     pub(crate) async fn recv(
         &self,
         bytes: &mut [u8],
@@ -45,6 +71,31 @@ impl Socket {
         {
             let (length, peer) = self.0.recv_from(bytes).await?;
             Ok(Some((length, peer, ReplySource)))
+        }
+    }
+
+    pub(crate) fn try_reply(
+        &self,
+        bytes: &[u8],
+        peer: SocketAddr,
+        source: &ReplySource,
+    ) -> io::Result<Option<usize>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            match packet_info::send_once(&self.0, bytes, peer, source) {
+                Ok(sent) => Ok(Some(sent)),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = source;
+            match self.0.try_send_to(bytes, peer) {
+                Ok(sent) => Ok(Some(sent)),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+                Err(error) => Err(error),
+            }
         }
     }
 

@@ -71,12 +71,12 @@ impl Ingress {
         None
     }
 
-    pub(crate) fn admit_query_permits(
+    pub(crate) fn admit_query_permits_borrowed(
         &self,
         peer: IpAddr,
-    ) -> Option<(Permit, OwnedSemaphorePermit)> {
+    ) -> Option<(Permit, tokio::sync::SemaphorePermit<'_>)> {
         let source = self.admit_query(peer)?;
-        let permit = self.queries.clone().try_acquire_owned().ok()?;
+        let permit = self.queries.try_acquire().ok()?;
         Some((source, permit))
     }
 
@@ -174,18 +174,15 @@ impl Ingress {
         transport: &str,
     ) -> (Option<Vec<u8>>, Option<Delivery<'_>>) {
         self.resolver.metrics().inc(Counter::EncryptedReceived);
-        let Some(_permits) = self.admit_query_permits(peer) else {
+        let Some(_permits) = self.admit_query_permits_borrowed(peer) else {
             self.resolver.metrics().inc(Counter::EncryptedRejected);
             return self.rejected_reply(bytes, peer, transport);
         };
         let (reply, delivery) = self
             .resolver
-            .resolve_for_delivery(bytes, peer, transport)
+            .resolve_wire_for_delivery(bytes, peer, transport, true)
             .await;
-        (
-            reply.and_then(|r| r.padding.encode_response(&r.message, true).ok()),
-            Some(delivery),
-        )
+        (reply, Some(delivery))
     }
 
     fn rejected_reply(

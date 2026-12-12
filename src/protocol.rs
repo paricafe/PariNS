@@ -14,6 +14,38 @@ use hickory_proto::{
 pub const MAX_MESSAGE: usize = u16::MAX as usize;
 pub const MAX_UDP_PAYLOAD: u16 = 1232;
 
+pub(crate) fn skip_wire_name(bytes: &[u8], pos: &mut usize) -> Result<()> {
+    let mut i = *pos;
+    let mut total = 0usize;
+    loop {
+        let len = *bytes
+            .get(i)
+            .ok_or_else(|| anyhow::anyhow!("truncated DNS name"))?;
+        match len & 0xC0 {
+            0x00 => {
+                i += 1;
+                if len == 0 {
+                    total += 1;
+                    ensure!(total <= 255, "DNS name too long");
+                    *pos = i;
+                    return Ok(());
+                }
+                let label_len = usize::from(len);
+                total += 1 + label_len;
+                ensure!(total <= 255, "DNS name too long");
+                ensure!(i + label_len <= bytes.len(), "truncated DNS label");
+                i += label_len;
+            }
+            0xC0 => {
+                ensure!(i + 2 <= bytes.len(), "truncated DNS name pointer");
+                *pos = i + 2;
+                return Ok(());
+            }
+            _ => anyhow::bail!("invalid DNS label prefix"),
+        }
+    }
+}
+
 pub fn has_padding(message: &Message) -> bool {
     message
         .edns
@@ -147,6 +179,144 @@ pub enum Request {
     Forward(Message),
     Reply(Message, Padding),
     Drop,
+}
+
+pub(crate) struct FastQuery<'a> {
+    pub id: u16,
+    pub rd: bool,
+    pub ad: bool,
+    pub cd: bool,
+    pub qname_wire: &'a [u8],
+    pub qtype: u16,
+    pub qclass: u16,
+    pub edns: bool,
+    pub dnssec_ok: bool,
+    pub udp_limit: usize,
+    pub padding_requested: bool,
+}
+
+pub(crate) fn parse_fast_query(bytes: &[u8]) -> Option<FastQuery<'_>> {
+    if bytes.len() < 12 || bytes.len() > MAX_MESSAGE {
+        return None;
+    }
+    if (bytes[2] & 0xFA) != 0 || (bytes[3] & 0x0F) != 0 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let ancount = u16::from_be_bytes([bytes[6], bytes[7]]);
+    let nscount = u16::from_be_bytes([bytes[8], bytes[9]]);
+    let arcount = u16::from_be_bytes([bytes[10], bytes[11]]);
+    if qdcount != 1 || ancount != 0 || nscount != 0 || arcount > 1 {
+        return None;
+    }
+
+    let qname_start = 12usize;
+    let mut pos = qname_start;
+    loop {
+        let len = *bytes.get(pos)?;
+        if len > 63 {
+            return None;
+        }
+        pos += 1;
+        if len == 0 {
+            if pos - qname_start > 255 {
+                return None;
+            }
+            break;
+        }
+        let label_len = usize::from(len);
+        let label = bytes.get(pos..pos + label_len)?;
+        if !label
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'*'))
+        {
+            return None;
+        }
+        pos += label_len;
+        if pos - qname_start > 255 {
+            return None;
+        }
+    }
+    let qname_wire = &bytes[qname_start..pos];
+    if pos + 4 > bytes.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]);
+    let qclass = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]);
+    pos += 4;
+    if qclass != 1 || matches!(qtype, 251 | 252 | 255) {
+        return None;
+    }
+
+    let (edns, dnssec_ok, udp_limit, padding_requested) = if arcount == 0 {
+        if pos != bytes.len() {
+            return None;
+        }
+        (false, false, 512, false)
+    } else {
+        if pos + 11 > bytes.len()
+            || bytes[pos] != 0
+            || u16::from_be_bytes([bytes[pos + 1], bytes[pos + 2]]) != 41
+            || bytes[pos + 5] != 0
+            || bytes[pos + 6] != 0
+        {
+            return None;
+        }
+        let udp_payload = u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]);
+        let dnssec_ok = (bytes[pos + 7] & 0x80) != 0;
+        let rdlen = usize::from(u16::from_be_bytes([bytes[pos + 9], bytes[pos + 10]]));
+        pos += 11;
+        if pos + rdlen != bytes.len() {
+            return None;
+        }
+        let mut padding = false;
+        while pos < bytes.len() {
+            if pos + 4 > bytes.len() {
+                return None;
+            }
+            let code = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]);
+            let opt_len = usize::from(u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]));
+            pos += 4;
+            if pos + opt_len > bytes.len() {
+                return None;
+            }
+            match code {
+                11 => {
+                    if opt_len != 0 && opt_len != 2 {
+                        return None;
+                    }
+                }
+                12 => {
+                    if padding {
+                        return None;
+                    }
+                    padding = true;
+                }
+                _ => return None,
+            }
+            pos += opt_len;
+        }
+        (
+            true,
+            dnssec_ok,
+            usize::from(udp_payload.clamp(512, MAX_UDP_PAYLOAD)),
+            padding,
+        )
+    };
+
+    Some(FastQuery {
+        id: u16::from_be_bytes([bytes[0], bytes[1]]),
+        rd: (bytes[2] & 0x01) != 0,
+        ad: (bytes[3] & 0x20) != 0,
+        cd: (bytes[3] & 0x10) != 0,
+        qname_wire,
+        qtype,
+        qclass,
+        edns,
+        dnssec_ok,
+        udp_limit,
+        padding_requested,
+    })
 }
 
 pub(crate) fn has_tcp_keepalive(bytes: &[u8]) -> bool {

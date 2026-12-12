@@ -190,9 +190,13 @@ impl Index {
         Ok(())
     }
     #[inline(always)]
-    fn match_path(&self, name: &Name, mut on_block: impl FnMut(Match)) -> Option<Match> {
+    fn match_path(&self, name: &Name, on_block: impl FnMut(Match)) -> Option<Match> {
         let query = Key::query(name);
-        let query = query.as_slice();
+        self.match_path_bytes(query.as_slice(), on_block)
+    }
+
+    #[inline(always)]
+    fn match_path_bytes(&self, query: &[u8], mut on_block: impl FnMut(Match)) -> Option<Match> {
         let mut index = 0;
         let mut position = 0;
         loop {
@@ -237,6 +241,40 @@ impl Index {
             }
             position += edge.len();
         }
+    }
+
+    pub fn blocks_wire_qname(&self, qname_wire: &[u8]) -> bool {
+        let mut labels = [&[][..]; 128];
+        let mut count = 0usize;
+        let mut rest = qname_wire;
+        while let Some((&len, tail)) = rest.split_first() {
+            if len == 0 {
+                break;
+            }
+            let l = usize::from(len);
+            if l > 63 || tail.len() < l || count >= labels.len() {
+                return false;
+            }
+            labels[count] = &tail[..l];
+            count += 1;
+            rest = &tail[l..];
+        }
+        let mut key = Key {
+            bytes: [0; 255],
+            len: 0,
+        };
+        for label in labels[..count].iter().rev() {
+            if key.len + 1 + label.len() > key.bytes.len() {
+                return false;
+            }
+            key.push(label);
+        }
+        let mut blocked = None;
+        self.match_path_bytes(key.as_slice(), |found| {
+            blocked.get_or_insert(found);
+        })
+        .or(blocked)
+        .is_some_and(|matched| (matched.group as u8) >= 2)
     }
 
     pub fn lookup(&self, name: &Name) -> Option<Match> {

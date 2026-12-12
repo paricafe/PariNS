@@ -584,7 +584,20 @@ impl Policy {
         ))
     }
 
+    #[inline]
+    pub(crate) fn has_rules(&self) -> bool {
+        self.index_rules() > 0
+    }
+
+    #[inline]
+    pub(crate) fn blocks_wire_qname(&self, qname_wire: &[u8]) -> bool {
+        self.index_rules() > 0 && self.data.index.blocks_wire_qname(qname_wire)
+    }
+
     pub fn block_query(&self, query: &Message) -> Option<(Message, BlockTrace)> {
+        if self.index_rules() == 0 {
+            return None;
+        }
         self.block_answer(query, query.queries[0].name())
     }
 
@@ -593,6 +606,17 @@ impl Policy {
             return None;
         }
         let question = &query.queries[0];
+        let has_cname = response
+            .answers
+            .iter()
+            .any(|rr| rr.dns_class == question.query_class() && matches!(rr.data, RData::CNAME(_)));
+        if !has_cname {
+            if let Some((answer, trace)) = self.block_answer(query, question.name()) {
+                *response = answer;
+                return Some(trace);
+            }
+            return None;
+        }
         let mut links: HashMap<&Name, Vec<&Name>> = HashMap::new();
         for rr in &response.answers {
             if rr.dns_class == question.query_class()

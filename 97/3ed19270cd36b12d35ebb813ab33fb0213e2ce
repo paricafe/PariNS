@@ -1,0 +1,320 @@
+src/tls/certificates.rs
+  21c28a6cad523e80 160-166,244
+src/policy.rs
+  21c28a6cad523e80 524-529,532-538,540-547,549-551
+src/ecs.rs
+  21c28a6cad523e80 93-99,107,109
+src/quic/diagnostics.rs
+  21c28a6cad523e80 12-46
+src/update/executor/mod.rs
+  21c28a6cad523e80 54-57,60-75,183-208,230,237-239,248,273-275,713,878-887,889-890,893,1010,1016-1022,1114,1118,1164,1170,1183
+src/manage/updates.rs
+  21c28a6cad523e80 254-257,259,401-427,430,437-442,455,487-490
+src/main.rs
+  21c28a6cad523e80 172
+src/update/reader.rs
+  21c28a6cad523e80 29
+src/update/executor/journal.rs
+  21c28a6cad523e80 176-182,270
+src/cache/sharing.rs
+  21c28a6cad523e80 61,155-156,166-171,173,282
+src/manage/filters.rs
+  21c28a6cad523e80 93
+src/quic.rs
+  21c28a6cad523e80 242-245,413,425,427
+src/limits.rs
+  21c28a6cad523e80 157
+src/upstreams.rs
+  21c28a6cad523e80 209
+src/update/executor/fs.rs
+  21c28a6cad523e80 50-52,59-65
+src/server.rs
+  21c28a6cad523e80 712-716,829,862,925
+src/update/ipc.rs
+  21c28a6cad523e80 78
+src/upstreams/diagnostics.rs
+  21c28a6cad523e80 46-58,67-69,432-450
+src/filter_subscriptions/store.rs
+  21c28a6cad523e80 2,265-278,290,302,313,323,364,387-397,399-400,422,480,544,617,704,730,739-750,809,960-986,988
+src/resolver.rs
+  21c28a6cad523e80 365-367,369,463,477,482,499,548,592-638,640-642,644-653,655-667,670-679,802,881-942,944-954,956
+src/recursion.rs
+  21c28a6cad523e80 455,460,482-486,498,528,559
+src/manage/updates/state.rs
+  21c28a6cad523e80 71-80,176,178,180-184
+src/filter_subscriptions/service/operations.rs
+  21c28a6cad523e80 72-82,84-116,183-185,237-239,297,356,382-398,445-477,479-506,518-546,548-568,570-575,577-581,603,778-788,790-791,826
+src/manage/live.rs
+  21c28a6cad523e80 127,131
+src/manage/transport.rs
+  21c28a6cad523e80 89-90,103-110,139-147
+src/filter_subscriptions/service.rs
+  21c28a6cad523e80 10,249,708-709,712,719,725-731
+src/manage/account.rs
+  21c28a6cad523e80 124,128
+src/cache.rs
+  21c28a6cad523e80 284,287-293,468,475-477,485-488
+src/metrics.rs
+  21c28a6cad523e80 14-21,23-76,141-142,165,167,171-174,178-187,262-263
+src/upstream.rs
+  21c28a6cad523e80 12,30,32,42,48,50,52,61,74,76,87,91,93,97,102,114
+src/flight.rs
+  21c28a6cad523e80 29-46
+src/tls.rs
+  21c28a6cad523e80 28,65-71,76,232-233,235,238,249,253-257,269,274-275,289,296,299,301,306,343,348,353,357,359,369,371-377,379-380,382-386
+src/policy/radix.rs
+  21c28a6cad523e80 192-193,214-215,217-220,222-223,229,236,241-250,253,263-269
+src/update/contract.rs
+  21c28a6cad523e80 70-81,84,149
+src/config.rs
+  21c28a6cad523e80 120-132,153,533-540,545-548,556-574,582-647
+src/manage/runtime.rs
+  21c28a6cad523e80 388-395,397-400,496-497,550
+src/doh.rs
+  21c28a6cad523e80 78-104,112-118,120,122,124-125,128,137-141,256,301-302
+src/admin.rs
+  21c28a6cad523e80 86-94,96-100
+src/manage/mod.rs
+  21c28a6cad523e80 217,221-223,225,230-234,236,241,259-262,265-269,285-310,358,412-423,425-434,437-439,615,635-636,640-643,678,684,705-706,731-734,736-740,777,779,788-789,791,832,845,847,857,953,970,983,1090,1113,1219-1222,1226
+src/manage/updates/operation.rs
+  21c28a6cad523e80 23-31,142,259-261,296-300,322-323,328,338,500-502,506,528-530,563-565,583-584,586,614-616
+src/storage/database.rs
+  21c28a6cad523e80 45-47,187,281-337,346-347,351,353-355,583,607,613-614,618-622,673-674,677,693,696-697,707,783,826,903,943-962,970,973,976,979,982,985,1006,1177,1203,1205,1232,1330
+src/filter_subscriptions/download.rs
+  21c28a6cad523e80 100-108,113,139,239
+src/manage/observation.rs
+  21c28a6cad523e80 174
+src/ingress.rs
+  21c28a6cad523e80 8-13,15-16,61-80,89-92,99-101,109-147,177,181-188
+src/https_reader.rs
+  21c28a6cad523e80 48
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.2.8-ntes.10",
+  "base_commit_sha": "973ed19270cd36b12d35ebb813ab33fb0213e2ce",
+  "prompts": {
+    "21c28a6cad523e80": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26909-c4e8-7540-95b2-2db2346eb1b7",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Natsuki-Kaede",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 2835,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "src/manage/updates.rs": {
+          "accepted_lines": 46
+        },
+        "src/upstream.rs": {
+          "accepted_lines": 16
+        },
+        "web/src/pages/config/SettingsPage.tsx": {
+          "accepted_lines": 32
+        },
+        "web/src/SaveBar.test.tsx": {
+          "accepted_lines": 50
+        },
+        "web/src/AuthPages.tsx": {
+          "accepted_lines": 3
+        },
+        "src/filter_subscriptions/download.rs": {
+          "accepted_lines": 12
+        },
+        "web/src/components/beui/style.css": {
+          "accepted_lines": 26
+        },
+        "web/src/config/context.test.tsx": {
+          "accepted_lines": 16
+        },
+        "src/server.rs": {
+          "accepted_lines": 8
+        },
+        "src/upstreams.rs": {
+          "accepted_lines": 1
+        },
+        "src/quic.rs": {
+          "accepted_lines": 7
+        },
+        "src/manage/updates/operation.rs": {
+          "accepted_lines": 38
+        },
+        "src/filter_subscriptions/service/operations.rs": {
+          "accepted_lines": 206
+        },
+        "web/src/pages/config/ReviewChanges.tsx": {
+          "accepted_lines": 149
+        },
+        "src/update/executor/journal.rs": {
+          "accepted_lines": 8
+        },
+        "src/update/reader.rs": {
+          "accepted_lines": 1
+        },
+        "src/policy/radix.rs": {
+          "accepted_lines": 32
+        },
+        "web/src/pages/observability/CacheMeters.tsx": {
+          "accepted_lines": 22
+        },
+        "src/manage/updates/state.rs": {
+          "accepted_lines": 17
+        },
+        "src/doh.rs": {
+          "accepted_lines": 47
+        },
+        "src/quic/diagnostics.rs": {
+          "accepted_lines": 35
+        },
+        "src/cache.rs": {
+          "accepted_lines": 16
+        },
+        "src/update/executor/fs.rs": {
+          "accepted_lines": 10
+        },
+        "web/src/pages/observability/TrendChart.tsx": {
+          "accepted_lines": 163
+        },
+        "src/filter_subscriptions/store.rs": {
+          "accepted_lines": 82
+        },
+        "src/metrics.rs": {
+          "accepted_lines": 82
+        },
+        "web/src/style.css": {
+          "accepted_lines": 377
+        },
+        "src/storage/database.rs": {
+          "accepted_lines": 120
+        },
+        "src/policy.rs": {
+          "accepted_lines": 24
+        },
+        "src/admin.rs": {
+          "accepted_lines": 14
+        },
+        "src/tls.rs": {
+          "accepted_lines": 47
+        },
+        "src/manage/mod.rs": {
+          "accepted_lines": 116
+        },
+        "src/flight.rs": {
+          "accepted_lines": 19
+        },
+        "src/main.rs": {
+          "accepted_lines": 1
+        },
+        "web/package.json": {
+          "accepted_lines": 2
+        },
+        "src/update/contract.rs": {
+          "accepted_lines": 14
+        },
+        "src/update/executor/mod.rs": {
+          "accepted_lines": 82
+        },
+        "web/src/pages/observability/observability.css": {
+          "accepted_lines": 11
+        },
+        "web/src/i18n/shell.ts": {
+          "accepted_lines": 9
+        },
+        "src/manage/filters.rs": {
+          "accepted_lines": 1
+        },
+        "web/src/App.tsx": {
+          "accepted_lines": 42
+        },
+        "web/src/pages/observability/LogsPage.tsx": {
+          "accepted_lines": 51
+        },
+        "src/manage/live.rs": {
+          "accepted_lines": 3
+        },
+        "web/src/i18n/views.ts": {
+          "accepted_lines": 28
+        },
+        "src/cache/sharing.rs": {
+          "accepted_lines": 13
+        },
+        "src/limits.rs": {
+          "accepted_lines": 1
+        },
+        "web/src/features/subscriptions/SourceCard.tsx": {
+          "accepted_lines": 2
+        },
+        "src/manage/transport.rs": {
+          "accepted_lines": 22
+        },
+        "web/src/i18n/console.ts": {
+          "accepted_lines": 4
+        },
+        "src/resolver.rs": {
+          "accepted_lines": 167
+        },
+        "src/https_reader.rs": {
+          "accepted_lines": 1
+        },
+        "web/src/pages/observability/LogDetail.tsx": {
+          "accepted_lines": 64
+        },
+        "src/upstreams/diagnostics.rs": {
+          "accepted_lines": 39
+        },
+        "web/src/pages/observability/__tests__/trend.test.tsx": {
+          "accepted_lines": 48
+        },
+        "src/tls/certificates.rs": {
+          "accepted_lines": 8
+        },
+        "src/ingress.rs": {
+          "accepted_lines": 87
+        },
+        "web/src/components/Odometer.tsx": {
+          "accepted_lines": 1
+        },
+        "web/src/config/context.tsx": {
+          "accepted_lines": 53
+        },
+        "src/config.rs": {
+          "accepted_lines": 111
+        },
+        "src/manage/observation.rs": {
+          "accepted_lines": 1
+        },
+        "src/ecs.rs": {
+          "accepted_lines": 9
+        },
+        "web/src/config/fieldErrors.tsx": {
+          "accepted_lines": 1
+        },
+        "web/src/pages/observability/OverviewPage.tsx": {
+          "accepted_lines": 62
+        },
+        "src/filter_subscriptions/service.rs": {
+          "accepted_lines": 13
+        },
+        "src/recursion.rs": {
+          "accepted_lines": 10
+        },
+        "src/manage/account.rs": {
+          "accepted_lines": 2
+        },
+        "src/manage/runtime.rs": {
+          "accepted_lines": 15
+        },
+        "web/src/pages/observability/trend.css": {
+          "accepted_lines": 14
+        },
+        "src/update/ipc.rs": {
+          "accepted_lines": 1
+        }
+      }
+    }
+  }
+}

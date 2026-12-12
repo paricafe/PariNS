@@ -1,0 +1,58 @@
+src/server.rs
+  d361ba6f7d491761 23,808-813,884,893-900,905,914,918,920,922,929,935,954,1021-1022
+src/metrics.rs
+  d361ba6f7d491761 5-8,168,177,276,295,302,304,306,354-355,362-365,369,375,383-393,407-411,413,426,541-557
+src/ingress.rs
+  d361ba6f7d491761 83-91
+src/server/udp_tests.rs
+  d361ba6f7d491761 1-135
+src/resolver.rs
+  d361ba6f7d491761 4,22,63,76-88,94,203-208,218,263,323-327,332,339,356,503-510,513-519,528-536,540-544,601,1036-1099
+src/resolver/refresh.rs
+  d361ba6f7d491761 394-435
+src/resolver/wire.rs
+  d361ba6f7d491761 3,6-11,15,28,30,33,36,39,48,68,78,87-88,90,104-108
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.2.8-ntes.10",
+  "base_commit_sha": "4a172c5a5b19ed44ae557e46061fadd2ad5d218d",
+  "prompts": {
+    "d361ba6f7d491761": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2699f-4061-7d22-8621-4dce8d355ee3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Natsuki-Kaede",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 431,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "src/ingress.rs": {
+          "accepted_lines": 9
+        },
+        "src/server.rs": {
+          "accepted_lines": 27
+        },
+        "src/resolver/refresh.rs": {
+          "accepted_lines": 43
+        },
+        "src/resolver.rs": {
+          "accepted_lines": 134
+        },
+        "src/server/udp_tests.rs": {
+          "accepted_lines": 135
+        },
+        "src/resolver/wire.rs": {
+          "accepted_lines": 24
+        },
+        "src/metrics.rs": {
+          "accepted_lines": 59
+        }
+      }
+    }
+  }
+}

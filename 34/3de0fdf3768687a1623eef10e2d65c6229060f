@@ -1,0 +1,117 @@
+src/cache.rs
+  d361ba6f7d491761 6,95-103,159-160,162-163,167-175,179-184,186,193,195-196,457-487,489-494,497,519,522,525-541,711-714,830,846-847,1064-1070,1072,1075,1192-1202,1247,1382-1383,1386-1387,1389-1392,1394-1395,1547-1548
+src/cache/tests.rs
+  d361ba6f7d491761 6,1071-1074
+src/cache/wire.rs
+  d361ba6f7d491761 58-64
+guide/configuration.md
+  d361ba6f7d491761 185
+src/cache/persistence.rs
+  d361ba6f7d491761 409
+src/cache/tests/removal.rs
+  d361ba6f7d491761 1-75
+src/cache/bucket.rs
+  d361ba6f7d491761 12-16,59-60,114-119
+src/cache/tests/refresh_outcomes.rs
+  d361ba6f7d491761 13-65
+src/cache/persistence/tests.rs
+  d361ba6f7d491761 448-496
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.2.8-ntes.10",
+  "base_commit_sha": "343de0fdf3768687a1623eef10e2d65c6229060f",
+  "prompts": {
+    "d361ba6f7d491761": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2699f-4061-7d22-8621-4dce8d355ee3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Natsuki-Kaede",
+      "messages": [],
+      "total_additions": 813,
+      "total_deletions": 308,
+      "accepted_lines": 772,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "src/resolver/refresh.rs": {
+          "additions": 48,
+          "deletions": 5,
+          "accepted_lines": 43
+        },
+        "src/server/udp_tests.rs": {
+          "additions": 153,
+          "deletions": 18,
+          "accepted_lines": 135
+        },
+        "src/cache/persistence/tests.rs": {
+          "additions": 51,
+          "deletions": 1,
+          "accepted_lines": 50
+        },
+        "src/metrics.rs": {
+          "additions": 61,
+          "deletions": 31,
+          "accepted_lines": 59
+        },
+        "src/cache/persistence.rs": {
+          "additions": 1,
+          "deletions": 12,
+          "accepted_lines": 1
+        },
+        "src/ingress.rs": {
+          "additions": 9,
+          "accepted_lines": 9
+        },
+        "src/cache/wire.rs": {
+          "additions": 7,
+          "accepted_lines": 7
+        },
+        "src/resolver.rs": {
+          "additions": 143,
+          "deletions": 31,
+          "accepted_lines": 134
+        },
+        "src/cache/bucket.rs": {
+          "additions": 13,
+          "deletions": 9,
+          "accepted_lines": 13
+        },
+        "src/resolver/wire.rs": {
+          "additions": 25,
+          "deletions": 20,
+          "accepted_lines": 24
+        },
+        "src/cache.rs": {
+          "additions": 136,
+          "deletions": 127,
+          "accepted_lines": 135
+        },
+        "src/cache/tests/refresh_outcomes.rs": {
+          "additions": 54,
+          "accepted_lines": 54
+        },
+        "src/cache/tests/removal.rs": {
+          "additions": 79,
+          "deletions": 4,
+          "accepted_lines": 75
+        },
+        "guide/configuration.md": {
+          "additions": 1,
+          "accepted_lines": 1
+        },
+        "src/cache/tests.rs": {
+          "additions": 5,
+          "deletions": 2,
+          "accepted_lines": 5
+        },
+        "src/server.rs": {
+          "additions": 27,
+          "deletions": 48,
+          "accepted_lines": 27
+        }
+      }
+    }
+  }
+}

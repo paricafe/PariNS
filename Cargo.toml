@@ -55,6 +55,7 @@ nix = { version = "0.31", default-features = false, features = ["sched", "user"]
 rustix = { version = "1.1.6", features = ["thread"] }
 
 [dev-dependencies]
+proptest = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 

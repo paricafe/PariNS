@@ -72,7 +72,7 @@ struct Slot(Arc<AtomicUsize>);
 impl Slot {
     fn reserve(count: &Arc<AtomicUsize>) -> Option<Self> {
         count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < PER_SESSION).then_some(n + 1)
             })
             .ok()?;

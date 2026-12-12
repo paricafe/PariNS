@@ -58,7 +58,7 @@ impl Hold {
         }
         let last = self
             .holds
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |holds| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |holds| {
                 (holds > 1).then(|| holds - 1)
             })
             .is_err();

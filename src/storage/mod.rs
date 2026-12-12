@@ -472,7 +472,7 @@ impl Handle {
             return;
         }
         if s.queue_entries
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
                 (n < s.limit_entries.load(Ordering::Relaxed)).then_some(n + 1)
             })
             .is_err()
@@ -481,7 +481,7 @@ impl Handle {
             return;
         }
         if s.queue_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
                 n.checked_add(charge)
                     .filter(|total| *total <= s.limit_bytes.load(Ordering::Relaxed))
             })

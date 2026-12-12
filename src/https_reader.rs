@@ -333,6 +333,8 @@ mod tests {
                 if address == stalled {
                     std::future::pending().await
                 } else {
+                    // Only the stalled attempt is virtual. Loopback readiness needs real time.
+                    tokio::time::resume();
                     TcpStream::connect(address).await
                 }
             }),
